@@ -1101,6 +1101,10 @@ async def post_advisory_exploited(advisory_id: str, request: Request, authorizat
         conn.close()
         raise HTTPException(status_code=409, detail={"error": {"code": "already_exploited", "message": "Already exploited"}})
     
+    if adv["withdrawn_day"] is not None:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "withdrawn", "message": "Advisory is withdrawn"}})
+    
     since = body.get("since")
     if since is not None:
         if not (0 <= since <= day):
@@ -1695,6 +1699,18 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     for r in cur.fetchall():
         amendments_by_advisory.setdefault(r["advisory_id"], []).append(dict(r))
     
+    # Timeline of states: (day, ranges, severity)
+    advisory_states = {}
+    for aid, adv in advisories.items():
+        advisory_states[aid] = [(adv["published_day"], json.loads(adv["ranges"]), adv["severity"])]
+    
+    for aid, am_list in amendments_by_advisory.items():
+        for am in am_list:
+            advisory_states.setdefault(aid, []).append((am["day"], json.loads(am["ranges"]), am["severity"]))
+    
+    for aid in advisory_states:
+        advisory_states[aid].sort(key=lambda x: x[0])
+    
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
     for r in cur.fetchall():
@@ -1743,37 +1759,35 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
 
             active_aids = set()
             for aid, adv in advisories.items():
-                if adv["published_day"] <= d:
-                    # Check withdrawal
-                    if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
-                        continue
-                    
-                    # Determine ranges and severity as of day d
-                    ranges = json.loads(adv["ranges"])
-                    
-                    # Apply amendments
-                    if aid in amendments_by_advisory:
-                        for am in amendments_by_advisory[aid]:
-                            if am["day"] <= d:
-                                ranges = json.loads(am["ranges"])
-                            else:
-                                break
-                    
-                    eco = adv["ecosystem"]
-                    pkg = adv["package"]
-                    if (eco, pkg) in current_pkgs:
-                        ver = current_pkgs[(eco, pkg)]
-                        if version_in_range(eco, ver, ranges):
-                            active_aids.add(aid)
+                # Check withdrawal (withdrawal state is also time-dependent, but withdrawal_day is static on advisory)
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
+                    continue
+                
+                # Get state as of day d
+                active_ranges = None
+                active_sev = None
+                for state_day, ranges, sev in advisory_states[aid]:
+                    if state_day <= d:
+                        active_ranges = ranges
+                        active_sev = sev
+                    else:
+                        break
+                
+                if active_ranges is None: # Not published yet
+                    continue
+
+                eco = adv["ecosystem"]
+                pkg = adv["package"]
+                if (eco, pkg) in current_pkgs:
+                    ver = current_pkgs[(eco, pkg)]
+                    if ver != "" and version_in_range(eco, ver, active_ranges):
+                        active_aids.add(aid)
 
             # Update open exposures
             for aid in list(open_exposures_dict.keys()):
                 if aid not in active_aids:
                     # Close exposure
-                    opened_day = open_exposures_dict.pop(aid)
-                    # If closed before or on as_of_day, check if it was open on as_of_day? Wait, open exposure means currently open on as_of_day (or closed on/after as_of_day? Wait, rule: "An open exposure... opens on the day rule 2 starts to hold... and closes on the day it stops holding. GET /exposures returns open exposures").
-                    # If it closed strictly before as_of_day, it is no longer open.
-                    pass
+                    open_exposures_dict.pop(aid)
 
             for aid in active_aids:
                 if aid not in open_exposures_dict:
@@ -1781,29 +1795,25 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     open_exposures_dict[aid] = d
 
         # Now, for any aid still in open_exposures_dict at end of simulation (or as_of_day), it is currently open!
-        # Wait, what if an exposure opened on day d <= as_of_day and is still open on as_of_day?
         for aid, opened_day in open_exposures_dict.items():
             adv = advisories[aid]
             
             # Determine state as of as_of_day
-            ranges = json.loads(adv["ranges"])
-            sev = adv["severity"]
-            
-            # Apply amendments up to as_of_day
-            if aid in amendments_by_advisory:
-                for am in amendments_by_advisory[aid]:
-                    if am["day"] <= as_of_day:
-                        ranges = json.loads(am["ranges"])
-                        sev = am["severity"]
-                    else:
-                        break
+            active_ranges = None
+            active_sev = None
+            for state_day, ranges, sev in advisory_states[aid]:
+                if state_day <= as_of_day:
+                    active_ranges = ranges
+                    active_sev = sev
+                else:
+                    break
             
             eco = adv["ecosystem"]
             if ecosystem_filter and eco != ecosystem_filter:
                 continue
             pkg = adv["package"]
             ver = current_pkgs.get((eco, pkg), "")
-            fix_by = get_fix_by(sev, opened_day)
+            fix_by = get_fix_by(active_sev, opened_day)
             exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
             overdue = as_of_day > fix_by
 
