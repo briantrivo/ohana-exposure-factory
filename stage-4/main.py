@@ -1690,6 +1690,11 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     cur.execute("SELECT * FROM advisories")
     advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
     
+    cur.execute("SELECT * FROM advisory_amendments ORDER BY day ASC")
+    amendments_by_advisory = {}
+    for r in cur.fetchall():
+        amendments_by_advisory.setdefault(r["advisory_id"], []).append(dict(r))
+    
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
     for r in cur.fetchall():
@@ -1739,11 +1744,25 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
             active_aids = set()
             for aid, adv in advisories.items():
                 if adv["published_day"] <= d:
+                    # Check withdrawal
+                    if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
+                        continue
+                    
+                    # Determine ranges and severity as of day d
+                    ranges = json.loads(adv["ranges"])
+                    
+                    # Apply amendments
+                    if aid in amendments_by_advisory:
+                        for am in amendments_by_advisory[aid]:
+                            if am["day"] <= d:
+                                ranges = json.loads(am["ranges"])
+                            else:
+                                break
+                    
                     eco = adv["ecosystem"]
                     pkg = adv["package"]
                     if (eco, pkg) in current_pkgs:
                         ver = current_pkgs[(eco, pkg)]
-                        ranges = json.loads(adv["ranges"])
                         if version_in_range(eco, ver, ranges):
                             active_aids.add(aid)
 
@@ -1765,12 +1784,25 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
         # Wait, what if an exposure opened on day d <= as_of_day and is still open on as_of_day?
         for aid, opened_day in open_exposures_dict.items():
             adv = advisories[aid]
+            
+            # Determine state as of as_of_day
+            ranges = json.loads(adv["ranges"])
+            sev = adv["severity"]
+            
+            # Apply amendments up to as_of_day
+            if aid in amendments_by_advisory:
+                for am in amendments_by_advisory[aid]:
+                    if am["day"] <= as_of_day:
+                        ranges = json.loads(am["ranges"])
+                        sev = am["severity"]
+                    else:
+                        break
+            
             eco = adv["ecosystem"]
             if ecosystem_filter and eco != ecosystem_filter:
                 continue
             pkg = adv["package"]
             ver = current_pkgs.get((eco, pkg), "")
-            sev = adv["severity"]
             fix_by = get_fix_by(sev, opened_day)
             exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
             overdue = as_of_day > fix_by
@@ -2018,18 +2050,21 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
             if (day % 7) in windows:
                 eligible_exposures.append(e)
 
-    # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
-    def exposure_weight(e):
-        # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
-        # Wait, weight formula from §11: weight = criticality * severity * (10 if advisory's exploited_day <= d else 1) * (5 if d > fix_by else 1)
-        dep = deps_map[e["deployment_id"]]
-        crit = dep["criticality"]
-        sev = e["severity"]
-        exp_mult = 10 if e["exploited"] else 1
-        over_mult = 5 if day > e["fix_by"] else 1
-        return crit * sev * exp_mult * over_mult
+# Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
+def get_exposure_weight(e, current_day, deps_map):
+    # If accepted, weight is 0
+    if e.get("accepted_until") and e["accepted_until"] >= current_day:
+        return 0
+        
+    # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
+    dep = deps_map[e["deployment_id"]]
+    crit = dep["criticality"]
+    sev = e["severity"]
+    exp_mult = 10 if e["exploited"] else 1
+    over_mult = 5 if current_day > e["fix_by"] else 1
+    return crit * sev * exp_mult * over_mult
 
-    eligible_exposures.sort(key=lambda x: (-exposure_weight(x), x["deployment_id"], x["advisory_id"]))
+    eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
 
     # Find releases for each package
     conn = get_db()
@@ -2222,12 +2257,7 @@ def get_summary(as_of: Optional[str] = None, authorization: Optional[str] = Head
 
     total_risk = 0
     for e in exposures:
-        dep = deps_map[e["deployment_id"]]
-        crit = dep["criticality"]
-        sev = e["severity"]
-        exp_m = 10 if e["exploited"] else 1
-        over_m = 5 if e["overdue"] else 1
-        total_risk += crit * sev * exp_m * over_m
+        total_risk += get_exposure_weight(e, query_day, deps_map)
 
     return {
         "day": query_day,
