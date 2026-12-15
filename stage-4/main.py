@@ -1735,7 +1735,7 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     freeze_map = {} # did -> set of days
     for f in freezes:
         did = f["deployment_id"]
-        for fd in range(f["from"], f["until"] + 1):
+        for fd in range(f["from_day"], f["until_day"] + 1):
             freeze_map.setdefault(did, set()).add(fd)
 
     results = []
