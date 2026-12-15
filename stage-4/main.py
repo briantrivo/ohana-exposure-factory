@@ -1471,7 +1471,7 @@ def validate_as_of(as_of: Optional[str]) -> Optional[int]:
     min_day = int(row["value"]) if row and row["value"] else 0
     conn.close()
     if val < 0 or val > max_day or val < min_day:
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid as_of range"}})
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid as_of range: val={val}, max_day={max_day}, min_day={min_day}"}})
     return val
 
 def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1679,7 +1679,7 @@ def validate_as_of(as_of: Optional[str]) -> Optional[int]:
     min_day = int(row["value"]) if row and row["value"] else 0
     conn.close()
     if val < 0 or val > max_day or val < min_day:
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid as_of range"}})
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid as_of range: val={val}, max_day={max_day}, min_day={min_day}"}})
     return val
 
 def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
