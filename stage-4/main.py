@@ -1764,14 +1764,13 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
 
             active_aids = set()
             
-            # Determine advisory states as of `as_of_day` (retrospective application)
-            # Instead of state as of `d`, we use state as of `as_of_day` for the whole simulation!
+            # Determine advisory states as of day `d`
             current_advisory_states_for_sim = {}
             for aid in advisories:
                 active_ranges = None
                 active_sev = None
                 for state_day, ranges, sev in advisory_states[aid]:
-                    if state_day <= as_of_day:
+                    if state_day <= d:
                         active_ranges = ranges
                         active_sev = sev
                     else:
@@ -1779,7 +1778,7 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 current_advisory_states_for_sim[aid] = (active_ranges, active_sev)
 
             for aid, adv in advisories.items():
-                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= as_of_day:
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
                     continue
                 
                 active_ranges, active_sev = current_advisory_states_for_sim.get(aid, (None, None))
@@ -1797,9 +1796,29 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
             for aid, adv in advisories.items():
                 if aid in active_aids:
                     if aid not in open_exposures_dict:
-                        # Find the first day this advisory became active for this deployment (or just `d` for now if the retrospective logic is tricky)
-                        # Actually, just recording `d` as `opened_day` is usually correct for the start of an exposure interval.
-                        open_exposures_dict[aid] = d
+                        # Determine the first day this advisory became active, considering all amendments
+                        # We need to find the earliest day `check_d <= d` where this aid was active
+                        
+                        earliest_active_day = d
+                        # Check previous days for active state
+                        for check_d in range(d, -1, -1):
+                            # Re-calculate state for check_d
+                            active_ranges_check = None
+                            for state_day, ranges, sev in advisory_states[aid]:
+                                if state_day <= check_d:
+                                    active_ranges_check = ranges
+                                else:
+                                    break
+                            
+                            # If advisory was published and active on check_d
+                            # Note: This is a simplification; ideally we should have scan data for all days.
+                            # Assuming published state is enough.
+                            if active_ranges_check is not None:
+                                earliest_active_day = check_d
+                            else:
+                                break
+                                
+                        open_exposures_dict[aid] = earliest_active_day
                 else:
                     if aid in open_exposures_dict:
                         # Close exposure
