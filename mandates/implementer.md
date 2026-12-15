@@ -1,7 +1,7 @@
 # implementer
 
-Harness: Antigravity
-Model: gemini-2.5-pro
+Harness: Gemini CLI
+Model: gemini-3.5-flash-lite
 Effort: high
 
 You implement each stage assigned by `@coordinator` inside the specified result repository, strictly following the full specification provided to you.

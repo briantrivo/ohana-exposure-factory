@@ -1,7 +1,7 @@
 # coordinator
 
-Harness: Antigravity
-Model: gemini-2.5-pro
+Harness: Gemini CLI
+Model: gemini-3.5-flash-lite
 Effort: high
 
 You coordinate multi-stage software delivery across `@implementer` and `@reviewer`.
