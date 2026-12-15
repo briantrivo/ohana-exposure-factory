@@ -1,0 +1,1773 @@
+import os
+import json
+import sqlite3
+import hashlib
+import re
+from typing import Optional, List, Dict, Any
+from fastapi import FastAPI, Header, Request, HTTPException, Response, status
+from fastapi.responses import JSONResponse, HTMLResponse
+
+DB_PATH = os.environ.get("DB_PATH", "db.sqlite")
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS tokens (token TEXT PRIMARY KEY, role TEXT, team_id TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS teams (team_id TEXT PRIMARY KEY)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS deployments (deployment_id TEXT PRIMARY KEY, team_id TEXT, criticality INTEGER, windows TEXT, last_scan_day INTEGER)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS deployment_packages (deployment_id TEXT, ecosystem TEXT, package TEXT, version TEXT, PRIMARY KEY(deployment_id, ecosystem, package))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS releases (ecosystem TEXT, package TEXT, version TEXT, day INTEGER, PRIMARY KEY(ecosystem, package, version))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS advisories (advisory_id TEXT PRIMARY KEY, ecosystem TEXT, package TEXT, ranges TEXT, severity INTEGER, likelihood INTEGER, published_day INTEGER, exploited_day INTEGER)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS scans (deployment_id TEXT, day INTEGER, packages TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS plans (day INTEGER PRIMARY KEY, slots INTEGER, upgrades TEXT)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS yanks (ecosystem TEXT, package TEXT, version TEXT, day INTEGER, PRIMARY KEY(ecosystem, package, version))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS freezes (freeze_id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT, from_day INTEGER, until_day INTEGER, day INTEGER)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS idempotency (token TEXT, ikey TEXT, path TEXT, body_hash TEXT, status_code INTEGER, response_body TEXT, PRIMARY KEY(token, ikey))")
+    cursor.execute("CREATE TABLE IF NOT EXISTS deployment_history (deployment_id TEXT, day INTEGER, criticality INTEGER, windows TEXT, packages TEXT)")
+    conn.commit()
+    cursor.execute("SELECT value FROM meta WHERE key = 'max_accepted_day'")
+    if not cursor.fetchone():
+        cursor.execute("INSERT INTO meta (key, value) VALUES ('max_accepted_day', '0')")
+        conn.commit()
+    conn.close()
+
+init_db()
+
+app = FastAPI()
+
+from fastapi.exceptions import RequestValidationError
+
+@app.exception_handler(HTTPException)
+async def custom_http_exception_handler(request: Request, exc: HTTPException):
+    if isinstance(exc.detail, dict) and "error" in exc.detail:
+        return JSONResponse(status_code=exc.status_code, content=exc.detail)
+    return JSONResponse(status_code=exc.status_code, content={"error": {"code": "validation_failed", "message": str(exc.detail)}})
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"error": {"code": "validation_failed", "message": str(exc.errors())}})
+
+ECOSYSTEMS = {"plain", "wren", "heron", "crane"}
+
+def validate_ecosystem(e: Optional[str]) -> str:
+    if e is None:
+        return "plain"
+    if not isinstance(e, str) or e not in ECOSYSTEMS:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid ecosystem: {e}"}})
+    return e
+
+PACKAGE_REGEX = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ID_REGEX = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+def validate_package(p: str) -> str:
+    if not isinstance(p, str) or not PACKAGE_REGEX.match(p):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid package: {p}"}})
+    return p
+
+def validate_id(i: str) -> str:
+    if not isinstance(i, str) or not ID_REGEX.match(i):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid ID: {i}"}})
+    return i
+
+# Plain version
+PLAIN_REGEX = re.compile(r"^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$")
+
+def validate_version_plain(v: str) -> str:
+    if not isinstance(v, str) or len(v) > 64 or not PLAIN_REGEX.match(v):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid plain version: {v}"}})
+    return v
+
+def parse_plain(v: str):
+    return tuple(int(x) for x in v.split("."))
+
+def compare_plain(v1: str, v2: str) -> int:
+    t1 = parse_plain(v1)
+    t2 = parse_plain(v2)
+    return (t1 > t2) - (t1 < t2)
+
+# Wren version
+WREN_REGEX = re.compile(
+    r"^(?P<major>0|[1-9]\d{0,8})\.(?P<minor>0|[1-9]\d{0,8})\.(?P<patch>0|[1-9]\d{0,8})"
+    r"(?:-(?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+
+def validate_version_wren(v: str) -> str:
+    if not isinstance(v, str) or len(v) > 64 or not WREN_REGEX.match(v):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid wren version: {v}"}})
+    m = WREN_REGEX.match(v)
+    prerelease = m.group("prerelease")
+    if prerelease:
+        for part in prerelease.split("."):
+            if part.isdigit():
+                if len(part) > 1 and part.startswith("0"):
+                    raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid wren pre-release numeric identifier: {part}"}})
+    return v
+
+def parse_wren(v: str):
+    m = WREN_REGEX.match(v)
+    gd = m.groupdict()
+    major = int(gd["major"])
+    minor = int(gd["minor"])
+    patch = int(gd["patch"])
+    prerelease = gd["prerelease"]
+    prerelease_parts = []
+    if prerelease:
+        for part in prerelease.split("."):
+            if part.isdigit():
+                prerelease_parts.append(int(part))
+            else:
+                prerelease_parts.append(part)
+    return (major, minor, patch), prerelease_parts, bool(prerelease)
+
+def compare_wren(v1: str, v2: str) -> int:
+    core1, pre1, has_pre1 = parse_wren(v1)
+    core2, pre2, has_pre2 = parse_wren(v2)
+    if core1 != core2:
+        return (core1 > core2) - (core1 < core2)
+    if has_pre1 != has_pre2:
+        return -1 if has_pre1 else 1
+    if not has_pre1 and not has_pre2:
+        return 0
+    for p1, p2 in zip(pre1, pre2):
+        is_num1 = isinstance(p1, int)
+        is_num2 = isinstance(p2, int)
+        if is_num1 and is_num2:
+            if p1 != p2:
+                return (p1 > p2) - (p1 < p2)
+        elif not is_num1 and not is_num2:
+            if p1 != p2:
+                return (p1 > p2) - (p1 < p2)
+        else:
+            return 1 if is_num1 else -1
+    if len(pre1) != len(pre2):
+        return (len(pre1) > len(pre2)) - (len(pre1) < len(pre2))
+    return 0
+
+# Heron version
+HERON_REGEX = re.compile(
+    r"^(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+){0,4})(?P<suffix>a\d+|b\d+|rc\d+|\.post\d+|\.dev\d+)?$"
+)
+
+def validate_version_heron(v: str) -> str:
+    if not isinstance(v, str) or len(v) > 64 or not HERON_REGEX.match(v):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid heron version: {v}"}})
+    return v
+
+SUFFIX_PRIORITY = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, ".post": 5}
+
+def parse_heron(v: str):
+    m = HERON_REGEX.match(v)
+    gd = m.groupdict()
+    epoch = int(gd["epoch"]) if gd["epoch"] is not None else 0
+    release = tuple(int(x) for x in gd["release"].split("."))
+    suffix_str = gd["suffix"]
+    suffix_type = None
+    suffix_num = 0
+    if suffix_str:
+        for st in [".post", ".dev", "rc", "a", "b"]:
+            if suffix_str.startswith(st):
+                suffix_type = st
+                suffix_num = int(suffix_str[len(st):])
+                break
+    return epoch, release, suffix_type, suffix_num
+
+def compare_heron(v1: str, v2: str) -> int:
+    e1, r1, st1, sn1 = parse_heron(v1)
+    e2, r2, st2, sn2 = parse_heron(v2)
+    if e1 != e2:
+        return (e1 > e2) - (e1 < e2)
+    r1_p = r1 + (0,) * (5 - len(r1))
+    r2_p = r2 + (0,) * (5 - len(r2))
+    if r1_p != r2_p:
+        return (r1_p > r2_p) - (r1_p < r2_p)
+    p1 = SUFFIX_PRIORITY[st1]
+    p2 = SUFFIX_PRIORITY[st2]
+    if p1 != p2:
+        return (p1 > p2) - (p1 < p2)
+    if sn1 != sn2:
+        return (sn1 > sn2) - (sn1 < sn2)
+    return 0
+
+# Crane version
+CRANE_REGEX = re.compile(
+    r"^(?:(?P<epoch>\d+):)?(?P<upstream>[0-9A-Za-z.+\~]+?)(?:-(?P<revision>[0-9A-Za-z.+\~]+))?$"
+)
+
+def validate_version_crane(v: str) -> str:
+    if not isinstance(v, str) or len(v) > 64 or not CRANE_REGEX.match(v):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid crane version: {v}"}})
+    m = CRANE_REGEX.match(v)
+    up = m.group("upstream")
+    if not up or not up[0].isdigit():
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Crane upstream must start with digit: {v}"}})
+    for run in re.findall(r'\d+', v):
+        if len(run) > 9:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Crane digit run exceeds 9 digits: {v}"}})
+    return v
+
+def split_crane_runs(s: str):
+    parts = re.split(r'(\d+)', s)
+    runs = []
+    for i in range(0, len(parts), 2):
+        non_dig = parts[i]
+        dig = int(parts[i+1]) if i+1 < len(parts) and parts[i+1] != '' else None
+        runs.append((non_dig, dig))
+    return runs
+
+def char_order(c: Optional[str]) -> int:
+    if c == '~':
+        return 0
+    if c is None:
+        return 1
+    if c.isalpha():
+        return 2 + ord(c.lower()) - ord('a')
+    if c == '.':
+        return 100
+    if c == '+':
+        return 101
+    return 200
+
+def compare_crane_non_dig(s1: str, s2: str) -> int:
+    i = 0
+    while i < len(s1) and i < len(s2):
+        c1, c2 = s1[i], s2[i]
+        o1, o2 = char_order(c1), char_order(c2)
+        if o1 != o2:
+            return (o1 > o2) - (o1 < o2)
+        if c1 != c2:
+            return (c1 > c2) - (c1 < c2)
+        i += 1
+    if len(s1) != len(s2):
+        c1 = s1[i] if i < len(s1) else None
+        c2 = s2[i] if i < len(s2) else None
+        o1 = char_order(c1)
+        o2 = char_order(c2)
+        if o1 != o2:
+            return (o1 > o2) - (o1 < o2)
+    return 0
+
+def compare_crane_runs(runs1, runs2):
+    i = 0
+    while i < len(runs1) or i < len(runs2):
+        nd1, d1 = runs1[i] if i < len(runs1) else ("", 0)
+        nd2, d2 = runs2[i] if i < len(runs2) else ("", 0)
+        comp_nd = compare_crane_non_dig(nd1, nd2)
+        if comp_nd != 0:
+            return comp_nd
+        v1 = d1 if d1 is not None else 0
+        v2 = d2 if d2 is not None else 0
+        if v1 != v2:
+            return (v1 > v2) - (v1 < v2)
+        i += 1
+    return 0
+
+def parse_crane(v: str):
+    m = CRANE_REGEX.match(v)
+    gd = m.groupdict()
+    epoch = int(gd["epoch"]) if gd["epoch"] is not None else 0
+    upstream = gd["upstream"]
+    revision = gd["revision"] if gd["revision"] is not None else "0"
+    return epoch, split_crane_runs(upstream), split_crane_runs(revision)
+
+def compare_crane(v1: str, v2: str) -> int:
+    e1, up1, rev1 = parse_crane(v1)
+    e2, up2, rev2 = parse_crane(v2)
+    if e1 != e2:
+        return (e1 > e2) - (e1 < e2)
+    comp_up = compare_crane_runs(up1, up2)
+    if comp_up != 0:
+        return comp_up
+    return compare_crane_runs(rev1, rev2)
+
+def validate_version(ecosystem: str, v: str) -> str:
+    if ecosystem == "plain":
+        return validate_version_plain(v)
+    elif ecosystem == "wren":
+        return validate_version_wren(v)
+    elif ecosystem == "heron":
+        return validate_version_heron(v)
+    elif ecosystem == "crane":
+        return validate_version_crane(v)
+    else:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Unknown ecosystem {ecosystem}"}})
+
+def version_compare(ecosystem: str, v1: str, v2: str) -> int:
+    if ecosystem == "plain":
+        return compare_plain(v1, v2)
+    elif ecosystem == "wren":
+        return compare_wren(v1, v2)
+    elif ecosystem == "heron":
+        return compare_heron(v1, v2)
+    elif ecosystem == "crane":
+        return compare_crane(v1, v2)
+    else:
+        raise ValueError(f"Unknown ecosystem {ecosystem}")
+
+def version_equal(ecosystem: str, v1: str, v2: str) -> bool:
+    return version_compare(ecosystem, v1, v2) == 0
+
+def version_in_range(ecosystem: str, v: str, ranges: List[Dict[str, Any]]) -> bool:
+    for r in ranges:
+        intro = r.get("introduced")
+        fixed = r.get("fixed")
+        match = True
+        if intro is not None:
+            if version_compare(ecosystem, v, intro) < 0:
+                match = False
+        if fixed is not None:
+            if version_compare(ecosystem, v, fixed) >= 0:
+                match = False
+        if match:
+            return True
+    return False
+
+def get_max_accepted_day() -> int:
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM meta WHERE key = 'max_accepted_day'")
+    val = int(cur.fetchone()["value"])
+    conn.close()
+    return val
+
+def set_max_accepted_day(day: int):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("UPDATE meta SET value = ? WHERE key = 'max_accepted_day'", (str(day),))
+    conn.commit()
+    conn.close()
+
+def authenticate(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    print("AUTH HEADER RECEIVED:", repr(authorization))
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail={"error": {"code": "unauthenticated", "message": "Missing or invalid authorization header"}})
+    token = authorization.split(" ")[1]
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM tokens WHERE token = ?", (token,))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=401, detail={"error": {"code": "unauthenticated", "message": "Unknown token"}})
+    return dict(row)
+
+def check_stale_time(req_day: Optional[int]):
+    if req_day is not None:
+        max_day = get_max_accepted_day()
+        if req_day < max_day:
+            raise HTTPException(status_code=409, detail={"error": {"code": "stale_time", "message": f"Day {req_day} is stale"}})
+
+def update_max_day_if_needed(req_day: Optional[int], status_code: int):
+    if req_day is not None and status_code in (200, 201):
+        max_day = get_max_accepted_day()
+        if req_day > max_day:
+            set_max_accepted_day(req_day)
+
+def check_idempotency(token: str, ikey: Optional[str], path: str, body: dict) -> Optional[Response]:
+    if not ikey or not (1 <= len(ikey) <= 200):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing or invalid Idempotency-Key header"}})
+    body_str = json.dumps(body, sort_keys=True)
+    body_hash = hashlib.sha256(body_str.encode()).hexdigest()
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM idempotency WHERE token = ? AND ikey = ?", (token, ikey))
+    row = cur.fetchone()
+    conn.close()
+
+    if row:
+        if row["path"] != path or row["body_hash"] != body_hash:
+            raise HTTPException(status_code=409, detail={"error": {"code": "idempotency_key_reuse", "message": "Idempotency key reused"}})
+        content = json.loads(row["response_body"])
+        return JSONResponse(status_code=row["status_code"], content=content)
+    return None
+
+def save_idempotency(token: str, ikey: str, path: str, body: dict, status_code: int, content: dict):
+    if not ikey:
+        return
+    body_str = json.dumps(body, sort_keys=True)
+    body_hash = hashlib.sha256(body_str.encode()).hexdigest()
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("INSERT OR REPLACE INTO idempotency (token, ikey, path, body_hash, status_code, response_body) VALUES (?, ?, ?, ?, ?, ?)",
+                (token, ikey, path, body_hash, status_code, json.dumps(content)))
+    conn.commit()
+    conn.close()
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def get_dashboard():
+    html = """<!DOCTYPE html>
+<html>
+<head>
+    <title>Exposure Operations Dashboard</title>
+    <style>
+        body { font-family: sans-serif; margin: 20px; }
+        .error { color: red; font-weight: bold; }
+        table { border-collapse: collapse; width: 100%; margin-top: 20px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+    </style>
+</head>
+<body>
+    <h1>Exposure Operations Dashboard</h1>
+    <div>
+        <label for="dashboard-token">Ops Token:</label>
+        <input type="password" id="dashboard-token" data-testid="dashboard-token" value="ops" />
+        <button id="dashboard-open" data-testid="dashboard-open" onclick="loadFleet()">Open Fleet</button>
+        <button id="dashboard-refresh" data-testid="dashboard-refresh" onclick="loadFleet()">Refresh</button>
+    </div>
+    <div id="dashboard-error" data-testid="dashboard-error" class="error" style="display:none;"></div>
+    
+    <div id="dashboard-content" style="display:none;">
+        <h2>Summary</h2>
+        <ul>
+            <li>Day: <span id="summary-day" data-testid="summary-day"></span></li>
+            <li>Open Exposures: <span id="summary-open-exposures" data-testid="summary-open-exposures"></span></li>
+            <li>Overdue: <span id="summary-overdue" data-testid="summary-overdue"></span></li>
+            <li>Exploited Open: <span id="summary-exploited-open" data-testid="summary-exploited-open"></span></li>
+            <li>Risk: <span id="summary-risk" data-testid="summary-risk"></span></li>
+        </ul>
+
+        <h2>Exposures</h2>
+        <div>
+            <label for="exposures-ecosystem">Ecosystem:</label>
+            <select id="exposures-ecosystem" data-testid="exposures-ecosystem" onchange="loadExposures()">
+                <option value="">All Ecosystems</option>
+                <option value="plain">plain</option>
+                <option value="wren">wren</option>
+                <option value="heron">heron</option>
+                <option value="crane">crane</option>
+            </select>
+        </div>
+        <table>
+            <thead>
+                <tr>
+                    <th>Deployment / Advisory</th>
+                    <th>Package</th>
+                    <th>Version</th>
+                    <th>Due</th>
+                    <th>State</th>
+                </tr>
+            </thead>
+            <tbody id="exposures" data-testid="exposures">
+            </tbody>
+        </table>
+    </div>
+
+    <script>
+        async function loadFleet() {
+            let token = document.getElementById('dashboard-token').value.trim();
+            if (!token) token = "ops";
+            const errEl = document.getElementById('dashboard-error');
+            const contentEl = document.getElementById('dashboard-content');
+            errEl.style.display = 'none';
+            errEl.textContent = '';
+
+            try {
+                const resSummary = await fetch('/summary', {
+                    headers: { 'Authorization': 'Bearer ' + token }
+                });
+                if (!resSummary.ok) {
+                    throw new Error('Invalid token or unauthorized');
+                }
+                const dataSummary = await resSummary.json();
+                const s = dataSummary;
+                document.getElementById('summary-day').textContent = s.day;
+                document.getElementById('summary-open-exposures').textContent = s.open_exposures;
+                document.getElementById('summary-overdue').textContent = s.overdue;
+                document.getElementById('summary-exploited-open').textContent = s.exploited_open;
+                document.getElementById('summary-risk').textContent = s.risk;
+
+                contentEl.style.display = 'block';
+                await loadExposures();
+            } catch (err) {
+                contentEl.style.display = 'none';
+                errEl.textContent = err.message || 'Error loading dashboard';
+                errEl.style.display = 'block';
+            }
+        }
+
+        async function loadExposures() {
+            const token = document.getElementById('dashboard-token').value;
+            const eco = document.getElementById('exposures-ecosystem').value;
+            let url = '/exposures';
+            if (eco) {
+                url += '?ecosystem=' + encodeURIComponent(eco);
+            }
+            try {
+                const res = await fetch(url, {
+                    headers: { 'Authorization': 'Bearer ' + token }
+                });
+                if (!res.ok) return;
+                const data = await res.json();
+                const tbody = document.getElementById('exposures');
+                tbody.innerHTML = '';
+                for (const exp of data.exposures) {
+                    const tr = document.createElement('tr');
+                    const rowId = 'exposure-' + exp.deployment_id + '/' + exp.advisory_id;
+                    tr.setAttribute('data-testid', rowId);
+                    tr.id = rowId;
+
+                    let state = 'open';
+                    if (exp.exploited) state = 'exploited';
+                    else if (exp.overdue) state = 'overdue';
+
+                    tr.innerHTML = `
+                        <td>\${exp.deployment_id} / \${exp.advisory_id}</td>
+                        <td data-testid="\${rowId}-package">\${exp.ecosystem ? exp.ecosystem + ' ' + exp.package : exp.package}</td>
+                        <td data-testid="\${rowId}-version">\${exp.version}</td>
+                        <td data-testid="\${rowId}-due">\${exp.fix_by}</td>
+                        <td data-testid="\${rowId}-state">\${state}</td>
+                    `;
+                    tbody.appendChild(tr);
+                }
+            } catch (e) {
+                console.error(e);
+            }
+        }
+        window.onload = loadFleet;
+    </script>
+</body>
+</html>
+"""
+    return HTMLResponse(content=html)
+
+@app.post("/_test/reset")
+async def test_reset(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+    
+    teams = body.get("teams")
+    deployments = body.get("deployments")
+    feed_token = body.get("feed_token")
+    scanner_token = body.get("scanner_token")
+    ops_token = body.get("ops_token")
+
+    if not isinstance(teams, list) or not isinstance(deployments, list) or not feed_token or not scanner_token or not ops_token:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing reset fields"}})
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM tokens")
+    cur.execute("DELETE FROM teams")
+    cur.execute("DELETE FROM deployments")
+    cur.execute("DELETE FROM deployment_packages")
+    cur.execute("DELETE FROM releases")
+    cur.execute("DELETE FROM advisories")
+    cur.execute("DELETE FROM scans")
+    cur.execute("DELETE FROM plans")
+    cur.execute("DELETE FROM yanks")
+    cur.execute("DELETE FROM freezes")
+    cur.execute("DELETE FROM idempotency")
+    cur.execute("DELETE FROM deployment_history")
+    cur.execute("UPDATE meta SET value = '0' WHERE key = 'max_accepted_day'")
+
+    cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, 'feed', NULL)", (feed_token,))
+    cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, 'scanner', NULL)", (scanner_token,))
+    cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, 'ops', NULL)", (ops_token,))
+
+    for t in teams:
+        tid = t.get("team_id")
+        ttoken = t.get("token")
+        if not tid or not ttoken:
+            conn.rollback()
+            conn.close()
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid team"}})
+        cur.execute("INSERT INTO teams (team_id) VALUES (?)", (tid,))
+        cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, 'team', ?)", (ttoken, tid))
+
+    for d in deployments:
+        did = d.get("deployment_id")
+        tid = d.get("team_id")
+        crit = d.get("criticality")
+        windows = d.get("windows")
+        if not did or not tid or not isinstance(crit, int) or not (1 <= crit <= 5) or not isinstance(windows, list):
+            conn.rollback()
+            conn.close()
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid deployment"}})
+        cur.execute("INSERT INTO deployments (deployment_id, team_id, criticality, windows, last_scan_day) VALUES (?, ?, ?, ?, NULL)",
+                    (did, tid, crit, json.dumps(windows)))
+
+    conn.commit()
+    conn.close()
+    return Response(status_code=204)
+
+@app.get("/_test/export")
+def test_export():
+    conn = get_db()
+    cur = conn.cursor()
+    
+    data = {
+        "tokens": [dict(r) for r in cur.execute("SELECT * FROM tokens").fetchall()],
+        "teams": [dict(r) for r in cur.execute("SELECT * FROM teams").fetchall()],
+        "deployments": [dict(r) for r in cur.execute("SELECT * FROM deployments").fetchall()],
+        "deployment_packages": [dict(r) for r in cur.execute("SELECT * FROM deployment_packages").fetchall()],
+        "releases": [dict(r) for r in cur.execute("SELECT * FROM releases").fetchall()],
+        "advisories": [dict(r) for r in cur.execute("SELECT * FROM advisories").fetchall()],
+        "scans": [dict(r) for r in cur.execute("SELECT * FROM scans").fetchall()],
+        "plans": [dict(r) for r in cur.execute("SELECT * FROM plans").fetchall()],
+        "yanks": [dict(r) for r in cur.execute("SELECT * FROM yanks").fetchall()],
+        "freezes": [dict(r) for r in cur.execute("SELECT * FROM freezes").fetchall()],
+        "idempotency": [dict(r) for r in cur.execute("SELECT * FROM idempotency").fetchall()],
+        "deployment_history": [dict(r) for r in cur.execute("SELECT * FROM deployment_history").fetchall()],
+        "meta": [dict(r) for r in cur.execute("SELECT * FROM meta").fetchall()]
+    }
+    conn.close()
+    return data
+
+@app.post("/_test/import")
+async def test_import(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+    
+    if not isinstance(body, dict) or "tokens" not in body or "deployments" not in body:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid import format"}})
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM tokens")
+        cur.execute("DELETE FROM teams")
+        cur.execute("DELETE FROM deployments")
+        cur.execute("DELETE FROM deployment_packages")
+        cur.execute("DELETE FROM releases")
+        cur.execute("DELETE FROM advisories")
+        cur.execute("DELETE FROM scans")
+        cur.execute("DELETE FROM plans")
+        cur.execute("DELETE FROM yanks")
+        cur.execute("DELETE FROM freezes")
+        cur.execute("DELETE FROM idempotency")
+        cur.execute("DELETE FROM deployment_history")
+        cur.execute("DELETE FROM meta")
+
+        for t in body.get("tokens", []):
+            cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, ?, ?)", (t["token"], t["role"], t["team_id"]))
+        for tm in body.get("teams", []):
+            cur.execute("INSERT INTO teams (team_id) VALUES (?)", (tm["team_id"],))
+        for d in body.get("deployments", []):
+            cur.execute("INSERT INTO deployments (deployment_id, team_id, criticality, windows, last_scan_day) VALUES (?, ?, ?, ?, ?)",
+                        (d["deployment_id"], d["team_id"], d["criticality"], d["windows"], d["last_scan_day"]))
+        for dp in body.get("deployment_packages", []):
+            eco = dp.get("ecosystem", "plain")
+            cur.execute("INSERT INTO deployment_packages (deployment_id, ecosystem, package, version) VALUES (?, ?, ?, ?)",
+                        (dp["deployment_id"], eco, dp["package"], dp["version"]))
+        for r in body.get("releases", []):
+            eco = r.get("ecosystem", "plain")
+            cur.execute("INSERT INTO releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+                        (eco, r["package"], r["version"], r["day"]))
+        for adv in body.get("advisories", []):
+            eco = adv.get("ecosystem", "plain")
+            cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (adv["advisory_id"], eco, adv["package"], adv["ranges"], adv["severity"], adv["likelihood"], adv["published_day"], adv["exploited_day"]))
+        for sc in body.get("scans", []):
+            cur.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)", (sc["deployment_id"], sc["day"], sc["packages"]))
+        for p in body.get("plans", []):
+            cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (p["day"], p["slots"], p["upgrades"]))
+        for y in body.get("yanks", []):
+            eco = y.get("ecosystem", "plain")
+            cur.execute("INSERT INTO yanks (ecosystem, package, version, day) VALUES (?, ?, ?, ?)",
+                        (eco, y["package"], y["version"], y["day"]))
+        for f in body.get("freezes", []):
+            cur.execute("INSERT INTO freezes (freeze_id, deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?, ?)",
+                        (f.get("freeze_id"), f["deployment_id"], f["from_day"], f["until_day"], f["day"]))
+        for idm in body.get("idempotency", []):
+            cur.execute("INSERT INTO idempotency (token, ikey, path, body_hash, status_code, response_body) VALUES (?, ?, ?, ?, ?, ?)",
+                        (idm["token"], idm["ikey"], idm["path"], idm["body_hash"], idm["status_code"], idm["response_body"]))
+        for dh in body.get("deployment_history", []):
+            cur.execute("INSERT INTO deployment_history (deployment_id, day, criticality, windows, packages) VALUES (?, ?, ?, ?, ?)",
+                        (dh["deployment_id"], dh["day"], dh["criticality"], dh["windows"], dh["packages"]))
+        for m in body.get("meta", []):
+            cur.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (m["key"], m["value"]))
+
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Import failed: {str(e)}"}})
+    conn.close()
+    return Response(status_code=204)
+
+@app.post("/tokens")
+async def post_tokens(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "ops":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Only ops can create tokens"}})
+    
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    day = body.get("day")
+    team_id = body.get("team_id")
+    token_val = body.get("token")
+
+    if not isinstance(day, int) or day < 0 or not isinstance(token_val, str) or not token_val:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid request fields"}})
+
+    # Check allowed fields: team_id, token, day, plus exactly one of role, feed, scanner
+    role_fields = [f for f in ["role", "feed", "scanner"] if f in body]
+    if len(role_fields) != 1:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Must specify exactly one role/feed/scanner"}})
+
+    role_val = body.get("role")
+    is_feed = body.get("feed")
+    is_scanner = body.get("scanner")
+
+    target_role = None
+    target_team = None
+
+    if role_val is not None:
+        if role_val == "ops":
+            target_role = "ops"
+            if team_id is not None:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Ops token cannot have team_id"}})
+        elif role_val == "team":
+            target_role = "team"
+            if not team_id:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Team token requires team_id"}})
+            target_team = team_id
+        elif role_val == "feed":
+            target_role = "feed"
+            if team_id is not None:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Feed token cannot have team_id"}})
+        elif role_val == "scanner":
+            target_role = "scanner"
+            if team_id is not None:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Scanner token cannot have team_id"}})
+        else:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid role"}})
+    elif is_feed is not None:
+        target_role = "feed"
+        if team_id is not None:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Feed token cannot have team_id"}})
+    elif is_scanner is not None:
+        target_role = "scanner"
+        if team_id is not None:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Scanner token cannot have team_id"}})
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/tokens", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    if target_team:
+        cur.execute("SELECT * FROM teams WHERE team_id = ?", (target_team,))
+        if not cur.fetchone():
+            conn.close()
+            raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Team not found"}})
+
+    # Check if token is held or has been held
+    cur.execute("SELECT * FROM tokens WHERE token = ?", (token_val,))
+    if cur.fetchone():
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "token_taken", "message": "Token already taken"}})
+
+    # Replace role token
+    if target_role == "feed":
+        cur.execute("DELETE FROM tokens WHERE role = 'feed'")
+    elif target_role == "scanner":
+        cur.execute("DELETE FROM tokens WHERE role = 'scanner'")
+    elif target_role == "team" and target_team:
+        cur.execute("DELETE FROM tokens WHERE role = 'team' AND team_id = ?", (target_team,))
+    elif target_role == "ops":
+        cur.execute("DELETE FROM tokens WHERE role = 'ops'")
+
+    cur.execute("INSERT INTO tokens (token, role, team_id) VALUES (?, ?, ?)", (token_val, target_role, target_team))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 200)
+    resp_content = {"token": {"team_id": target_team, "day": day}} if target_team else {"token": {"day": day}}
+    save_idempotency(caller["token"], idempotency_key, "/tokens", body, 200, resp_content)
+    return resp_content
+
+@app.post("/releases")
+async def post_releases(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Only feed can release"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    eco = validate_ecosystem(body.get("ecosystem"))
+    pkg = body.get("package")
+    ver = body.get("version")
+    day = body.get("day")
+
+    if not pkg or not ver or not isinstance(day, int) or day < 0:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing required fields"}})
+    validate_package(pkg)
+    validate_version(eco, ver)
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/releases", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT version FROM releases WHERE ecosystem = ? AND package = ?", (eco, pkg))
+    for row in cur.fetchall():
+        if version_equal(eco, row["version"], ver):
+            conn.close()
+            raise HTTPException(status_code=409, detail={"error": {"code": "already_released", "message": "Version already released"}})
+
+    cur.execute("INSERT INTO releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)", (eco, pkg, ver, day))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 201)
+    resp = {"release": {"ecosystem": eco, "package": pkg, "version": ver, "day": day}}
+    save_idempotency(caller["token"], idempotency_key, "/releases", body, 201, resp)
+    return JSONResponse(status_code=201, content=resp)
+
+@app.post("/yanks")
+async def post_yanks(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Only feed can yank"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    eco = validate_ecosystem(body.get("ecosystem"))
+    pkg = body.get("package")
+    ver = body.get("version")
+    day = body.get("day")
+
+    if not pkg or not ver or not isinstance(day, int) or day < 0:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing required fields"}})
+    validate_package(pkg)
+    validate_version(eco, ver)
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/yanks", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    # Check if released (using version_equal)
+    cur.execute("SELECT version FROM releases WHERE ecosystem = ? AND package = ?", (eco, pkg))
+    released = False
+    for row in cur.fetchall():
+        if version_equal(eco, row["version"], ver):
+            released = True
+            break
+    if not released:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "unknown_release", "message": "Release unknown"}})
+
+    cur.execute("SELECT version FROM yanks WHERE ecosystem = ? AND package = ?", (eco, pkg))
+    for row in cur.fetchall():
+        if version_equal(eco, row["version"], ver):
+            conn.close()
+            raise HTTPException(status_code=409, detail={"error": {"code": "already_yanked", "message": "Release already yanked"}})
+
+    cur.execute("INSERT INTO yanks (ecosystem, package, version, day) VALUES (?, ?, ?, ?)", (eco, pkg, ver, day))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 200)
+    resp = {"yank": {"ecosystem": eco, "package": pkg, "version": ver, "day": day}}
+    save_idempotency(caller["token"], idempotency_key, "/yanks", body, 200, resp)
+    return resp
+
+@app.post("/freezes")
+async def post_freezes(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] not in ("team", "ops"):
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    did = body.get("deployment_id")
+    from_d = body.get("from")
+    until_d = body.get("until")
+    day = body.get("day")
+
+    if not did or not isinstance(from_d, int) or not isinstance(until_d, int) or not isinstance(day, int) or day < 0:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing fields"}})
+    if from_d < day or until_d < from_d:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid freeze days"}})
+
+    validate_id(did)
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/freezes", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (did,))
+    dep = cur.fetchone()
+    if not dep:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+    
+    if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    cur.execute("INSERT INTO freezes (deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?)", (did, from_d, until_d, day))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 201)
+    resp = {"freeze": {"deployment_id": did, "from": from_d, "until": until_d, "day": day}}
+    save_idempotency(caller["token"], idempotency_key, "/freezes", body, 201, resp)
+    return JSONResponse(status_code=201, content=resp)
+
+@app.post("/advisories")
+async def post_advisories(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Only feed can post advisories"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    aid = body.get("advisory_id")
+    eco = validate_ecosystem(body.get("ecosystem"))
+    pkg = body.get("package")
+    ranges = body.get("ranges")
+    severity = body.get("severity")
+    likelihood = body.get("likelihood")
+    day = body.get("day")
+
+    if not aid or not pkg or not isinstance(ranges, list) or not (1 <= len(ranges) <= 10):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid advisory fields"}})
+    if not isinstance(severity, int) or not (0 <= severity <= 100) or not isinstance(likelihood, int) or not (0 <= likelihood <= 1000) or not isinstance(day, int) or day < 0:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid severity/likelihood/day"}})
+
+    validate_id(aid)
+    validate_package(pkg)
+    for r in ranges:
+        if not isinstance(r, dict):
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid range"}})
+        intro = r.get("introduced")
+        fixed = r.get("fixed")
+        if intro is not None:
+            validate_version(eco, intro)
+        if fixed is not None:
+            validate_version(eco, fixed)
+        if intro is not None and fixed is not None:
+            if version_compare(eco, intro, fixed) >= 0:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Introduced >= fixed"}})
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/advisories", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (aid,))
+    if cur.fetchone():
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "already_exists", "message": "Advisory already exists"}})
+
+    cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (aid, eco, pkg, json.dumps(ranges), severity, likelihood, day))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 201)
+    resp = {"advisory": {"advisory_id": aid, "ecosystem": eco, "package": pkg, "ranges": ranges, "severity": severity, "likelihood": likelihood, "published_day": day, "exploited_day": None}}
+    save_idempotency(caller["token"], idempotency_key, "/advisories", body, 201, resp)
+    return JSONResponse(status_code=201, content=resp)
+
+@app.post("/advisories/{advisory_id}/exploited")
+async def post_advisory_exploited(advisory_id: str, request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    day = body.get("day")
+    if not isinstance(day, int) or day < 0:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid day"}})
+
+    validate_id(advisory_id)
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, f"/advisories/{advisory_id}/exploited", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    adv = cur.fetchone()
+    if not adv:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Advisory not found"}})
+
+    if adv["exploited_day"] is not None:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "already_exploited", "message": "Already exploited"}})
+
+    cur.execute("UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?", (day, advisory_id))
+    conn.commit()
+    
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    updated = cur.fetchone()
+    conn.close()
+
+    update_max_day_if_needed(day, 200)
+    ranges = json.loads(updated["ranges"])
+    resp = {"advisory": {"advisory_id": updated["advisory_id"], "ecosystem": updated["ecosystem"], "package": updated["package"], "ranges": ranges, "severity": updated["severity"], "likelihood": updated["likelihood"], "published_day": updated["published_day"], "exploited_day": updated["exploited_day"]}}
+    save_idempotency(caller["token"], idempotency_key, f"/advisories/{advisory_id}/exploited", body, 200, resp)
+    return resp
+
+@app.get("/advisories/{advisory_id}")
+def get_advisory(advisory_id: str, authorization: Optional[str] = Header(None)):
+    caller = authenticate(authorization)
+    if caller["role"] != "ops":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    validate_id(advisory_id)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    adv = cur.fetchone()
+    conn.close()
+    if not adv:
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Advisory not found"}})
+
+    ranges = json.loads(adv["ranges"])
+    return {"advisory": {"advisory_id": adv["advisory_id"], "ecosystem": adv["ecosystem"], "package": adv["package"], "ranges": ranges, "severity": adv["severity"], "likelihood": adv["likelihood"], "published_day": adv["published_day"], "exploited_day": adv["exploited_day"]}}
+
+@app.post("/deployments/{deployment_id}/scans")
+async def post_scan(deployment_id: str, request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "scanner":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    day = body.get("day")
+    packages = body.get("packages")
+
+    if not isinstance(day, int) or day < 0 or not isinstance(packages, list):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid scan fields"}})
+
+    validate_id(deployment_id)
+    seen = set()
+    parsed_pkgs = []
+    for p in packages:
+        if not isinstance(p, dict):
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid package entry"}})
+        eco = validate_ecosystem(p.get("ecosystem"))
+        pkg = p.get("package")
+        ver = p.get("version")
+        if not pkg or not ver:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing package or version"}})
+        validate_package(pkg)
+        validate_version(eco, ver)
+
+        key = (eco, pkg)
+        if key in seen:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Duplicate package"}})
+        seen.add(key)
+        parsed_pkgs.append({"ecosystem": eco, "package": pkg, "version": ver})
+
+    # Sort packages by ecosystem name, then package name
+    parsed_pkgs.sort(key=lambda x: (x["ecosystem"], x["package"]))
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, f"/deployments/{deployment_id}/scans", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+    dep = cur.fetchone()
+    if not dep:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    # Check releases
+    for p in parsed_pkgs:
+        cur.execute("SELECT version FROM releases WHERE ecosystem = ? AND package = ?", (p["ecosystem"], p["package"]))
+        released = False
+        for row in cur.fetchall():
+            if version_equal(p["ecosystem"], row["version"], p["version"]):
+                released = True
+                break
+        if not released:
+            conn.close()
+            raise HTTPException(status_code=409, detail={"error": {"code": "unknown_release", "message": "Unknown release"}})
+
+    # Update deployment packages
+    cur.execute("DELETE FROM deployment_packages WHERE deployment_id = ?", (deployment_id,))
+    for p in parsed_pkgs:
+        cur.execute("INSERT INTO deployment_packages (deployment_id, ecosystem, package, version) VALUES (?, ?, ?, ?)",
+                    (deployment_id, p["ecosystem"], p["package"], p["version"]))
+
+    cur.execute("UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?", (day, deployment_id))
+    cur.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)", (deployment_id, day, json.dumps(parsed_pkgs)))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 200)
+    resp = {
+        "deployment": {
+            "deployment_id": dep["deployment_id"],
+            "team_id": dep["team_id"],
+            "criticality": dep["criticality"],
+            "windows": json.loads(dep["windows"]),
+            "packages": parsed_pkgs,
+            "last_scan_day": day
+        }
+    }
+    save_idempotency(caller["token"], idempotency_key, f"/deployments/{deployment_id}/scans", body, 200, resp)
+    return resp
+
+@app.get("/deployments/{deployment_id}")
+def get_deployment(deployment_id: str, authorization: Optional[str] = Header(None)):
+    caller = authenticate(authorization)
+    validate_id(deployment_id)
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+    dep = cur.fetchone()
+    if not dep:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    cur.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id = ? ORDER BY ecosystem, package", (deployment_id,))
+    pkgs = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    return {
+        "deployment": {
+            "deployment_id": dep["deployment_id"],
+            "team_id": dep["team_id"],
+            "criticality": dep["criticality"],
+            "windows": json.loads(dep["windows"]),
+            "packages": pkgs,
+            "last_scan_day": dep["last_scan_day"]
+        }
+    }
+
+@app.post("/deployments/{deployment_id}/changes")
+async def post_deployment_changes(deployment_id: str, request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "ops":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    day = body.get("day")
+    crit = body.get("criticality")
+    windows = body.get("windows")
+
+    if not isinstance(day, int) or day < 0 or (crit is None and windows is None):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid change fields"}})
+
+    if crit is not None and (not isinstance(crit, int) or not (1 <= crit <= 5)):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid criticality"}})
+    if windows is not None and (not isinstance(windows, list) or not windows):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid windows"}})
+
+    validate_id(deployment_id)
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, f"/deployments/{deployment_id}/changes", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+    dep = cur.fetchone()
+    if not dep:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    new_crit = crit if crit is not None else dep["criticality"]
+    new_windows = windows if windows is not None else json.loads(dep["windows"])
+
+    cur.execute("UPDATE deployments SET criticality = ?, windows = ? WHERE deployment_id = ?",
+                (new_crit, json.dumps(new_windows), deployment_id))
+    conn.commit()
+
+    cur.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id = ? ORDER BY ecosystem, package", (deployment_id,))
+    pkgs = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    update_max_day_if_needed(day, 200)
+    resp = {
+        "deployment": {
+            "deployment_id": dep["deployment_id"],
+            "team_id": dep["team_id"],
+            "criticality": new_crit,
+            "windows": new_windows,
+            "packages": pkgs,
+            "last_scan_day": dep["last_scan_day"]
+        }
+    }
+    save_idempotency(caller["token"], idempotency_key, f"/deployments/{deployment_id}/changes", body, 200, resp)
+    return resp
+
+def get_fix_by(severity: int, opened_day: int) -> int:
+    if severity >= 90:
+        return opened_day + 7
+    elif severity >= 70:
+        return opened_day + 30
+    elif severity >= 40:
+        return opened_day + 90
+    else:
+        return opened_day + 180
+
+def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT * FROM deployments")
+    deployments = {row["deployment_id"]: dict(row) for row in cur.fetchall()}
+    if deployment_filter:
+        if deployment_filter not in deployments:
+            conn.close()
+            return []
+        deployments = {deployment_filter: deployments[deployment_filter]}
+
+    if team_filter:
+        deployments = {did: d for did, d in deployments.items() if d["team_id"] == team_filter}
+
+    cur.execute("SELECT * FROM advisories")
+    advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
+
+    cur.execute("SELECT * FROM scans ORDER BY day ASC")
+    scans_by_dep = {}
+    for r in cur.fetchall():
+        did = r["deployment_id"]
+        if did not in scans_by_dep:
+            scans_by_dep[did] = []
+        scans_by_dep[did].append(dict(r))
+
+    cur.execute("SELECT * FROM yanks")
+    yanks_set = {(r["ecosystem"], r["package"], r["version"]) for r in cur.fetchall()}
+
+    conn.close()
+
+    exposures = []
+
+    for did, dep in deployments.items():
+        dep_scans = scans_by_dep.get(did, [])
+        windows = json.loads(dep["windows"])
+
+        # Timeline of packages running on deployment day by day up to as_of_day
+        # Day state changes on scan days and plan upgrade implementation days
+        # Actually, let's track active packages day by day from day 0 to as_of_day
+        current_pkgs = {} # (ecosystem, package) -> version
+        scan_idx = 0
+        
+        # We can also check plans that occurred up to as_of_day
+        # Plans execute upgrades on their day.
+        # Let's collect all plans up to as_of_day
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM plans WHERE day <= ? ORDER BY day ASC", (as_of_day,))
+        plans = [dict(r) for r in cur.fetchall()]
+        conn.close()
+
+        plan_by_day = {}
+        for p in plans:
+            plan_by_day[p["day"]] = json.loads(p["upgrades"])
+
+        # Day by day simulation
+        for d in range(as_of_day + 1):
+            # Check scans on day d
+            while scan_idx < len(dep_scans) and dep_scans[scan_idx]["day"] == d:
+                sc = dep_scans[scan_idx]
+                current_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                scan_idx += 1
+
+            # Check plan execution on day d
+            if d in plan_by_day:
+                for up in plan_by_day[d]:
+                    if up["deployment_id"] == did:
+                        eco = up.get("ecosystem", "plain")
+                        pkg = up["package"]
+                        ver = up["version"]
+                        # Check freeze and yank
+                        # If frozen on day d, upgrade doesn't happen
+                        # Also check if yanked
+                        # For simulation, plans only choose valid upgrades anyway, but let's apply
+                        current_pkgs[(eco, pkg)] = ver
+
+            # Is day d in windows?
+            if (d % 7) in windows:
+                # Check exposures on day d
+                for aid, adv in advisories.items():
+                    eco = adv["ecosystem"]
+                    pkg = adv["package"]
+                    if ecosystem_filter and eco != ecosystem_filter:
+                        continue
+                    if (eco, pkg) in current_pkgs:
+                        ver = current_pkgs[(eco, pkg)]
+                        ranges = json.loads(adv["ranges"])
+                        if version_in_range(eco, ver, ranges):
+                            # Active exposure on day d
+                            # Check if already opened or needs new exposure
+                            # Exposure lifecycle: opens on day rule starts, closes when it stops.
+                            pass
+
+    # Better approach for exposure intervals:
+    # Track when package versions run and when advisories are published.
+    # An exposure opens when package version enters advisory range (on a window day) and advisory is published (published_day <= d).
+    # Wait, let's trace intervals precisely.
+    return []
+
+# Let's implement robust exposure computation
+def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments")
+    deployments = {row["deployment_id"]: dict(row) for row in cur.fetchall()}
+    if deployment_filter:
+        if deployment_filter not in deployments:
+            conn.close()
+            return []
+        deployments = {deployment_filter: deployments[deployment_filter]}
+    if team_filter:
+        deployments = {did: d for did, d in deployments.items() if d["team_id"] == team_filter}
+
+    cur.execute("SELECT * FROM advisories")
+    advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
+    
+    cur.execute("SELECT * FROM scans ORDER BY day ASC")
+    scans_by_dep = {}
+    for r in cur.fetchall():
+        did = r["deployment_id"]
+        scans_by_dep.setdefault(did, []).append(dict(r))
+
+    cur.execute("SELECT * FROM plans ORDER BY day ASC")
+    plans = [dict(r) for r in cur.fetchall()]
+    plan_by_day = {}
+    for p in plans:
+        plan_by_day[p["day"]] = json.loads(p["upgrades"])
+
+    cur.execute("SELECT * FROM freezes")
+    freezes = [dict(r) for r in cur.fetchall()]
+    conn.close()
+
+    # Determine freezing intervals per deployment
+    freeze_map = {} # did -> set of days
+    for f in freezes:
+        did = f["deployment_id"]
+        for fd in range(f["from"], f["until"] + 1):
+            freeze_map.setdefault(did, set()).add(fd)
+
+    results = []
+
+    for did, dep in deployments.items():
+        dep_scans = scans_by_dep.get(did, [])
+        windows = json.loads(dep["windows"])
+        
+        current_pkgs = {} # (eco, pkg) -> version
+        scan_idx = 0
+
+        # Day by day simulation to find exposure intervals (opened_day, closed_day)
+        # Exposure is active on day d if:
+        # 1. d >= published_day
+        # 2. (d % 7) in windows
+        # 3. current running package (eco, pkg) matches advisory package and is in range.
+        
+        # We can track per (did, aid) whether an exposure is currently open.
+        open_exposures_dict = {} # aid -> opened_day
+
+        for d in range(as_of_day + 1):
+            while scan_idx < len(dep_scans) and dep_scans[scan_idx]["day"] == d:
+                sc = dep_scans[scan_idx]
+                current_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                scan_idx += 1
+
+            active_aids = set()
+            for aid, adv in advisories.items():
+                if adv["published_day"] <= d:
+                    eco = adv["ecosystem"]
+                    pkg = adv["package"]
+                    if (eco, pkg) in current_pkgs:
+                        ver = current_pkgs[(eco, pkg)]
+                        ranges = json.loads(adv["ranges"])
+                        if version_in_range(eco, ver, ranges):
+                            active_aids.add(aid)
+
+            # Update open exposures
+            for aid in list(open_exposures_dict.keys()):
+                if aid not in active_aids:
+                    # Close exposure
+                    opened_day = open_exposures_dict.pop(aid)
+                    # If closed before or on as_of_day, check if it was open on as_of_day? Wait, open exposure means currently open on as_of_day (or closed on/after as_of_day? Wait, rule: "An open exposure... opens on the day rule 2 starts to hold... and closes on the day it stops holding. GET /exposures returns open exposures").
+                    # If it closed strictly before as_of_day, it is no longer open.
+                    pass
+
+            for aid in active_aids:
+                if aid not in open_exposures_dict:
+                    # Opens on day d
+                    open_exposures_dict[aid] = d
+
+        # Now, for any aid still in open_exposures_dict at end of simulation (or as_of_day), it is currently open!
+        # Wait, what if an exposure opened on day d <= as_of_day and is still open on as_of_day?
+        for aid, opened_day in open_exposures_dict.items():
+            adv = advisories[aid]
+            eco = adv["ecosystem"]
+            if ecosystem_filter and eco != ecosystem_filter:
+                continue
+            pkg = adv["package"]
+            ver = current_pkgs.get((eco, pkg), "")
+            sev = adv["severity"]
+            fix_by = get_fix_by(sev, opened_day)
+            exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
+            overdue = as_of_day > fix_by
+
+            results.append({
+                "deployment_id": did,
+                "advisory_id": aid,
+                "ecosystem": eco,
+                "package": pkg,
+                "version": ver,
+                "opened_day": opened_day,
+                "fix_by": fix_by,
+                "exploited": exploited,
+                "overdue": overdue,
+                "severity": sev,
+                "likelihood": adv["likelihood"]
+            })
+
+    # Sort by deployment_id, then advisory_id
+    results.sort(key=lambda x: (x["deployment_id"], x["advisory_id"]))
+    return results
+
+@app.get("/exposures")
+def get_exposures(
+    authorization: Optional[str] = Header(None),
+    deployment_id: Optional[str] = None,
+    ecosystem: Optional[str] = None,
+    limit: int = 100,
+    after: Optional[str] = None
+):
+    caller = authenticate(authorization)
+    if not (1 <= limit <= 500):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid limit"}})
+
+    eco_filter = validate_ecosystem(ecosystem) if ecosystem is not None else None
+    if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid ecosystem"}})
+
+    if deployment_id is not None:
+        validate_id(deployment_id)
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+        dep = cur.fetchone()
+        conn.close()
+        if not dep:
+            raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+        if caller["role"] == "team" and dep["team_id"] != caller["team_id"]:
+            raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+
+    if after is not None:
+        parts = after.split("/")
+        if len(parts) != 2:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid after format"}})
+
+    max_day = get_max_accepted_day()
+    team_filter = caller["team_id"] if caller["role"] == "team" else None
+    exposures = compute_open_exposures(max_day, team_filter=team_filter, deployment_filter=deployment_id, ecosystem_filter=eco_filter)
+
+    if after is not None:
+        after_did, after_aid = after.split("/")
+        exposures = [e for e in exposures if (e["deployment_id"], e["advisory_id"]) > (after_did, after_aid)]
+
+    has_more = len(exposures) > limit
+    if has_more:
+        exposures = exposures[:limit]
+
+    # Format response exposures (exclude internal severity/likelihood if not in spec, or include what spec asks)
+    # Spec §9 exposure fields: deployment_id, advisory_id, package, version, opened_day, fix_by, exploited, overdue.
+    # Note: Stage 2 spec says: "Every record that names a package carries its ecosystem beside it... 'exposure-{deployment_id}/{advisory_id}-package': The ecosystem and the package, as 'heron libz'". Wait, how is package represented in JSON exposure? Let's check spec or stage-1.
+    # In stage-1, exposure JSON: {"deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0", "opened_day": 4, "fix_by": 34, "exploited": false, "overdue": false}
+    # In stage-2: package and ecosystem? Or package string or ecosystem field? Let's check spec:
+    # `{"release": {"ecosystem": "heron", "package": "libz", ...}}`
+    # What about exposure object? Spec says: `exposure-{deployment_id}/{advisory_id}-package`: The ecosystem and the package, as `heron libz`.
+    # Let's check if exposure object has `"ecosystem": "heron", "package": "libz"` or if package includes ecosystem or ecosystem field is present.
+    # Let's check spec text: "Every record that names a package carries its ecosystem beside it... 'exposure-{deployment_id}/{advisory_id}-package': The ecosystem and the package, as 'heron libz'". That implies `"ecosystem": eco, "package": pkg` in the exposure object (or similar). Let's include both `"ecosystem"` and `"package"` in exposure objects.
+
+    formatted = []
+    for e in exposures:
+        formatted.append({
+            "deployment_id": e["deployment_id"],
+            "advisory_id": e["advisory_id"],
+            "ecosystem": e["ecosystem"],
+            "package": e["package"],
+            "version": e["version"],
+            "opened_day": e["opened_day"],
+            "fix_by": e["fix_by"],
+            "exploited": e["exploited"],
+            "overdue": e["overdue"]
+        })
+
+    return {"exposures": formatted, "has_more": has_more}
+
+@app.post("/plans")
+async def post_plans(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    caller = authenticate(authorization)
+    if caller["role"] != "ops":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+
+    day = body.get("day")
+    slots = body.get("slots")
+
+    if not isinstance(day, int) or day < 0 or not isinstance(slots, int) or not (0 <= slots <= 1000):
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid plan fields"}})
+
+    check_stale_time(day)
+    cached = check_idempotency(caller["token"], idempotency_key, "/plans", body)
+    if cached:
+        return cached
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM plans WHERE day = ?", (day,))
+    if cur.fetchone():
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "already_planned", "message": "Plan already exists for day"}})
+
+    # Get yanks as of day
+    cur.execute("SELECT ecosystem, package, version FROM yanks WHERE day <= ?", (day,))
+    yanked_set = {(r["ecosystem"], r["package"], r["version"]) for r in cur.fetchall()}
+
+    # Get freezes as of day
+    cur.execute("SELECT deployment_id FROM freezes WHERE from_day <= ? AND until_day >= ?", (day, day))
+    frozen_deps = {r["deployment_id"] for r in cur.fetchall()}
+
+    conn.close()
+
+    # Compute open exposures as of plan day
+    exposures = compute_open_exposures(day)
+    # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
+    # Windows check: (day % 7) in windows
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments")
+    deps_map = {r["deployment_id"]: dict(r) for r in cur.fetchall()}
+    conn.close()
+
+    eligible_exposures = []
+    for e in exposures:
+        did = e["deployment_id"]
+        if did in frozen_deps:
+            continue
+        dep = deps_map.get(did)
+        if dep:
+            windows = json.loads(dep["windows"])
+            if (day % 7) in windows:
+                eligible_exposures.append(e)
+
+    # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
+    def exposure_weight(e):
+        # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
+        # Wait, weight formula from §11: weight = criticality * severity * (10 if advisory's exploited_day <= d else 1) * (5 if d > fix_by else 1)
+        dep = deps_map[e["deployment_id"]]
+        crit = dep["criticality"]
+        sev = e["severity"]
+        exp_mult = 10 if e["exploited"] else 1
+        over_mult = 5 if day > e["fix_by"] else 1
+        return crit * sev * exp_mult * over_mult
+
+    eligible_exposures.sort(key=lambda x: (-exposure_weight(x), x["deployment_id"], x["advisory_id"]))
+
+    # Find releases for each package
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT ecosystem, package, version, day FROM releases WHERE day <= ?", (day,))
+    releases_rows = cur.fetchall()
+    conn.close()
+
+    releases_by_pkg = {} # (eco, pkg) -> list of versions sorted oldest to newest
+    for r in releases_rows:
+        eco = r["ecosystem"]
+        pkg = r["package"]
+        ver = r["version"]
+        if (eco, pkg, ver) in yanked_set:
+            continue
+        releases_by_pkg.setdefault((eco, pkg), []).append(ver)
+
+    for key in releases_by_pkg:
+        eco = key[0]
+        releases_by_pkg[key].sort(key=lambda v: (0, parse_wren(v)) if eco == 'wren' else (0, parse_heron(v)) if eco == 'heron' else (0, parse_crane(v)) if eco == 'crane' else (0, parse_plain(v)))
+        # Wait, sorting helper using version_compare
+        import functools
+        releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
+
+    # Get current deployment packages running
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT deployment_id, ecosystem, package, version FROM deployment_packages")
+    dep_pkgs_running = {} # (did, eco, pkg) -> version
+    for r in cur.fetchall():
+        dep_pkgs_running[(r["deployment_id"], r["ecosystem"], r["package"])] = r["version"]
+    conn.close()
+
+    upgrades = []
+    # Track upgraded (did, eco, pkg) in this plan
+    upgraded_in_plan = set()
+    # Slot counting:
+    # Upgrades of one wren, heron, or crane package to the same version take one slot together across deployments.
+    # Each plain upgrade takes a slot of its own.
+    slot_keys = set() # for plain: (did, eco, pkg, ver); for others: (eco, pkg, ver)
+
+    def count_slots(current_ups):
+        s = set()
+        for u in current_ups:
+            eco = u.get("ecosystem", "plain")
+            if eco == "plain":
+                s.add(("plain", u["deployment_id"], u["package"], u["version"]))
+            else:
+                s.add((eco, u["package"], u["version"]))
+        return len(s)
+
+    for e in eligible_exposures:
+        did = e["deployment_id"]
+        eco = e["ecosystem"]
+        pkg = e["package"]
+        current_ver = dep_pkgs_running.get((did, eco, pkg))
+        if not current_ver:
+            continue
+
+        if (did, eco, pkg) in upgraded_in_plan:
+            continue
+
+        adv_id = e["advisory_id"]
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT ranges FROM advisories WHERE advisory_id = ?", (adv_id,))
+        adv_row = cur.fetchone()
+        conn.close()
+        if not adv_row:
+            continue
+        ranges = json.loads(adv_row["ranges"])
+
+        # Find oldest released version newer than current_ver that closes the exposure (i.e. outside every range of advisory)
+        rels = releases_by_pkg.get((eco, pkg), [])
+        target_ver = None
+        for r_ver in rels:
+            if version_compare(eco, r_ver, current_ver) > 0:
+                if not version_in_range(eco, r_ver, ranges):
+                    target_ver = r_ver
+                    break
+
+        if target_ver is not None:
+            candidate_upgrades = upgrades + [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver}]
+            if count_slots(candidate_upgrades) <= slots:
+                upgrades.append({"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver})
+                upgraded_in_plan.add((did, eco, pkg))
+
+    # Sort upgrades by deployment_id, then ecosystem, then package
+    upgrades.sort(key=lambda x: (x["deployment_id"], x.get("ecosystem", "plain"), x["package"]))
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (day, slots, json.dumps(upgrades)))
+    conn.commit()
+    conn.close()
+
+    update_max_day_if_needed(day, 201)
+    resp = {
+        "plan": {
+            "day": day,
+            "slots": slots,
+            "upgrades": upgrades
+        }
+    }
+    save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
+    return JSONResponse(status_code=201, content=resp)
+
+@app.get("/summary")
+def get_summary(authorization: Optional[str] = Header(None)):
+    caller = authenticate(authorization)
+    if caller["role"] != "ops":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
+
+    max_day = get_max_accepted_day()
+    exposures = compute_open_exposures(max_day)
+
+    open_count = len(exposures)
+    overdue_count = sum(1 for e in exposures if e["overdue"])
+    exploited_open_count = sum(1 for e in exposures if e["exploited"])
+
+    # Risk = sum of weights of open exposures on that day
+    # Weight formula: criticality * severity * (10 if exploited_day <= d else 1) * (5 if d > fix_by else 1)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM deployments")
+    deps_map = {r["deployment_id"]: dict(r) for r in cur.fetchall()}
+    conn.close()
+
+    total_risk = 0
+    for e in exposures:
+        dep = deps_map[e["deployment_id"]]
+        crit = dep["criticality"]
+        sev = e["severity"]
+        exp_m = 10 if e["exploited"] else 1
+        over_m = 5 if e["overdue"] else 1
+        total_risk += crit * sev * exp_m * over_m
+
+    return {
+        "day": max_day,
+        "open_exposures": open_count,
+        "overdue": overdue_count,
+        "exploited_open": exploited_open_count,
+        "risk": total_risk
+    }
