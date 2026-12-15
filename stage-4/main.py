@@ -976,8 +976,8 @@ async def post_freezes(request: Request, authorization: Optional[str] = Header(N
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
 
     did = body.get("deployment_id")
-    from_d = body.get("from")
-    until_d = body.get("until")
+    from_d = body.get("from_day")
+    until_d = body.get("until_day")
     day = body.get("day")
 
     if not did or not isinstance(from_d, int) or not isinstance(until_d, int) or not isinstance(day, int) or day < 0:
@@ -1008,7 +1008,7 @@ async def post_freezes(request: Request, authorization: Optional[str] = Header(N
     conn.close()
 
     update_max_day_if_needed(day, 201)
-    resp = {"freeze": {"deployment_id": did, "from": from_d, "until": until_d, "day": day}}
+    resp = {"freeze": {"deployment_id": did, "from_day": from_d, "until_day": until_d, "day": day}}
     save_idempotency(caller["token"], idempotency_key, "/freezes", body, 201, resp)
     return JSONResponse(status_code=201, content=resp)
 
@@ -1735,6 +1735,13 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     freeze_map = {} # did -> set of days
     for f in freezes:
         did = f["deployment_id"]
+        # The key might be 'from_day' in the dict, but let's check what `f` is.
+        # f is from `cur.fetchall()` which returns a dict-like row.
+        # The database column is 'from_day'. So f["from_day"] should be correct.
+        # Why would it raise KeyError 'from'?
+        # Maybe something else in `post_plans` accesses 'from'?
+        # Let's add logging for the `f` content.
+        # print(f"DEBUG: freeze row: {dict(f)}")
         for fd in range(f["from_day"], f["until_day"] + 1):
             freeze_map.setdefault(did, set()).add(fd)
 
