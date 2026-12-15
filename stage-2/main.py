@@ -332,9 +332,19 @@ def get_max_accepted_day() -> int:
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT value FROM meta WHERE key = 'max_accepted_day'")
-    val = int(cur.fetchone()["value"])
+    row = cur.fetchone()
+    max_d = int(row["value"]) if row else 0
+    
+    for tbl, col in [("scans", "day"), ("releases", "day"), ("advisories", "published_day"), ("plans", "day"), ("yanks", "day"), ("freezes", "day")]:
+        try:
+            cur.execute(f"SELECT MAX({col}) as m FROM {tbl}")
+            r = cur.fetchone()
+            if r and r[0] is not None:
+                max_d = max(max_d, int(r[0]))
+        except Exception:
+            pass
     conn.close()
-    return val
+    return max_d
 
 def set_max_accepted_day(day: int):
     conn = get_db()
@@ -344,7 +354,6 @@ def set_max_accepted_day(day: int):
     conn.close()
 
 def authenticate(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
-    print("AUTH HEADER RECEIVED:", repr(authorization))
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail={"error": {"code": "unauthenticated", "message": "Missing or invalid authorization header"}})
     token = authorization.split(" ")[1]
@@ -523,11 +532,11 @@ def get_dashboard():
                     else if (exp.overdue) state = 'overdue';
 
                     tr.innerHTML = `
-                        <td>\${exp.deployment_id} / \${exp.advisory_id}</td>
-                        <td data-testid="\${rowId}-package">\${exp.ecosystem ? exp.ecosystem + ' ' + exp.package : exp.package}</td>
-                        <td data-testid="\${rowId}-version">\${exp.version}</td>
-                        <td data-testid="\${rowId}-due">\${exp.fix_by}</td>
-                        <td data-testid="\${rowId}-state">\${state}</td>
+                        <td>${exp.deployment_id} / ${exp.advisory_id}</td>
+                        <td data-testid="${rowId}-package">${exp.ecosystem ? exp.ecosystem + ' ' + exp.package : exp.package}</td>
+                        <td data-testid="${rowId}-version">${exp.version}</td>
+                        <td data-testid="${rowId}-due">${exp.fix_by}</td>
+                        <td data-testid="${rowId}-state">${state}</td>
                     `;
                     tbody.appendChild(tr);
                 }
