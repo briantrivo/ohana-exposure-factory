@@ -1777,6 +1777,18 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
 
             via_map = compute_via_for_deployment(conn, did, current_pkgs, as_of_day)
             via_list = via_map.get((eco, pkg), [])
+            # Check accepted risk
+            accepted_until = None
+            conn_acc = get_db()
+            cur_acc = conn_acc.cursor()
+            cur_acc.execute("SELECT * FROM acceptances WHERE deployment_id = ? AND advisory_id = ? AND from_day <= ? AND until_day >= ?", (did, aid, as_of_day, as_of_day))
+            acc = cur_acc.fetchone()
+            if acc:
+                accepted_until = acc["until_day"]
+            conn_acc.close()
+            if accepted_until:
+                overdue = as_of_day > fix_by and as_of_day > accepted_until
+
             results.append({
                 "deployment_id": did,
                 "advisory_id": aid,
@@ -1789,7 +1801,8 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 "exploited": exploited,
                 "overdue": overdue,
                 "severity": sev,
-                "likelihood": adv["likelihood"]
+                "likelihood": adv["likelihood"],
+                "accepted_until": accepted_until
             })
 
     # Sort by deployment_id, then advisory_id
@@ -1870,7 +1883,8 @@ def get_exposures(
             "opened_day": e["opened_day"],
             "fix_by": e["fix_by"],
             "exploited": e["exploited"],
-            "overdue": e["overdue"]
+            "overdue": e["overdue"],
+            "accepted_until": e["accepted_until"]
         })
 
     return {"exposures": formatted, "has_more": has_more}
