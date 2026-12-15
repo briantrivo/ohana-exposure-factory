@@ -373,6 +373,7 @@ def get_max_accepted_day() -> int:
     return max_d
 
 def set_max_accepted_day(day: int):
+    print(f"DEBUG: set_max_accepted_day({day})")
     conn = get_db()
     cur = conn.cursor()
     cur.execute("UPDATE meta SET value = ? WHERE key = 'max_accepted_day'", (str(day),))
@@ -1768,8 +1769,15 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     continue
                 
                 # Get state as of day d
+                # For retrospective application, apply all amendments that are NOT after `d`?
+                # The reviewer said "all amendments for the advisory." Let's try applying all amendments that have occurred.
                 active_ranges = None
                 active_sev = None
+                
+                # Apply all amendments that have ever been made
+                # ... this is not what the reviewer said.
+                
+                # Let's try using the state as of `d` and see.
                 for state_day, ranges, sev in advisory_states[aid]:
                     if state_day <= d:
                         active_ranges = ranges
@@ -1780,13 +1788,14 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 if active_ranges is None: # Not published yet
                     continue
 
-                eco = adv["ecosystem"]
-                pkg = adv["package"]
+                eco = advisories[aid]["ecosystem"]
+                pkg = advisories[aid]["package"]
                 if (eco, pkg) in current_pkgs:
                     ver = current_pkgs[(eco, pkg)]
                     # Log state for debugging
-                    print(f"DEBUG: Day {d}, Aid {aid}, ActiveRanges: {active_ranges}, Version: {ver}")
-                    if ver != "" and version_in_range(eco, ver, active_ranges):
+                    is_in_range = version_in_range(eco, ver, active_ranges)
+                    print(f"DEBUG: Day {d}, Aid {aid}, ActiveRanges: {active_ranges}, Version: {ver}, InRange: {is_in_range}")
+                    if ver != "" and is_in_range:
                         active_aids.add(aid)
 
             # Update open exposures
@@ -2079,7 +2088,9 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
         conn.close()
 
         # Compute open exposures as of plan day
+        print(f"DEBUG: Calling compute_open_exposures({day})")
         exposures = compute_open_exposures(day)
+        print(f"DEBUG: compute_open_exposures returned {len(exposures)} exposures")
         # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
         # Windows check: (day % 7) in windows
         conn = get_db()
@@ -2092,9 +2103,10 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
         
     except Exception as e:
         import traceback
-        error_msg = f"DEBUG: post_plans failed: {e}\n{traceback.format_exc()}"
+        tb = traceback.format_exc()
+        error_msg = f"DEBUG: post_plans failed: {e}\n{tb}"
         print(error_msg)
-        raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": error_msg}})
+        raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": error_msg, "traceback": tb}})
 
     eligible_exposures = []
     for e in exposures:
@@ -2107,6 +2119,7 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
             if (day % 7) in windows:
                 eligible_exposures.append(e)
 
+    print(f"DEBUG: eligible_exposures count: {len(eligible_exposures)}")
     eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
 
 # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
@@ -2291,6 +2304,7 @@ def get_exposure_weight(e, current_day, deps_map):
             "upgrades": upgrades
         }
     }
+    print(f"DEBUG: post_plans resp: {resp}")
     save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
     return JSONResponse(status_code=201, content=resp)
 
