@@ -340,12 +340,16 @@ def version_in_range(ecosystem: str, v: str, ranges: List[Dict[str, Any]]) -> bo
         intro = r.get("introduced")
         fixed = r.get("fixed")
         match = True
-        if intro is not None:
-            if version_compare(ecosystem, v, intro) < 0:
-                match = False
-        if fixed is not None:
-            if version_compare(ecosystem, v, fixed) >= 0:
-                match = False
+        try:
+            if intro is not None:
+                if version_compare(ecosystem, v, intro) < 0:
+                    match = False
+            if fixed is not None:
+                if version_compare(ecosystem, v, fixed) >= 0:
+                    match = False
+        except ValueError as e:
+            print(f"DEBUG: version_compare failed: {e}")
+            raise e
         if match:
             return True
     return False
@@ -1780,6 +1784,8 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 pkg = adv["package"]
                 if (eco, pkg) in current_pkgs:
                     ver = current_pkgs[(eco, pkg)]
+                    # Log state for debugging
+                    print(f"DEBUG: Day {d}, Aid {aid}, ActiveRanges: {active_ranges}, Version: {ver}")
                     if ver != "" and version_in_range(eco, ver, active_ranges):
                         active_aids.add(aid)
 
@@ -2040,7 +2046,11 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
     conn.close()
 
     # Compute open exposures as of plan day
-    exposures = compute_open_exposures(day)
+    try:
+        exposures = compute_open_exposures(day)
+    except Exception as e:
+        print(f"DEBUG: compute_open_exposures failed: {e}")
+        raise e
     # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
     # Windows check: (day % 7) in windows
     conn = get_db()
@@ -2060,21 +2070,26 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
             if (day % 7) in windows:
                 eligible_exposures.append(e)
 
+    eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
+
 # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
 def get_exposure_weight(e, current_day, deps_map):
     # If accepted, weight is 0
     if e.get("accepted_until") and e["accepted_until"] >= current_day:
         return 0
-        
+
     # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
-    dep = deps_map[e["deployment_id"]]
+    did = e["deployment_id"]
+    if did not in deps_map:
+        print(f"DEBUG: deployment_id {did} not in deps_map")
+        return 0
+    dep = deps_map[did]
     crit = dep["criticality"]
     sev = e["severity"]
     exp_mult = 10 if e["exploited"] else 1
     over_mult = 5 if current_day > e["fix_by"] else 1
     return crit * sev * exp_mult * over_mult
 
-    eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
 
     # Find releases for each package
     conn = get_db()
