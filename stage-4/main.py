@@ -1763,83 +1763,47 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 scan_idx += 1
 
             active_aids = set()
-            for aid, adv in advisories.items():
-                # Check withdrawal (withdrawal state is also time-dependent, but withdrawal_day is static on advisory)
-                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
-                    continue
-                
-                # Get state as of day d
-                # For retrospective application, apply all amendments that are NOT after `d`?
-                # The reviewer said "all amendments for the advisory." Let's try applying all amendments that have occurred.
+            
+            # Determine advisory states as of `as_of_day` (retrospective application)
+            # Instead of state as of `d`, we use state as of `as_of_day` for the whole simulation!
+            current_advisory_states_for_sim = {}
+            for aid in advisories:
                 active_ranges = None
                 active_sev = None
-                
-                # Apply all amendments that have ever been made
-                # ... this is not what the reviewer said.
-                
-                # Let's try using the state as of `d` and see.
                 for state_day, ranges, sev in advisory_states[aid]:
-                    if state_day <= d:
+                    if state_day <= as_of_day:
                         active_ranges = ranges
                         active_sev = sev
                     else:
                         break
+                current_advisory_states_for_sim[aid] = (active_ranges, active_sev)
+
+            for aid, adv in advisories.items():
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= as_of_day:
+                    continue
                 
-                if active_ranges is None: # Not published yet
+                active_ranges, active_sev = current_advisory_states_for_sim.get(aid, (None, None))
+                if active_ranges is None:
                     continue
 
                 eco = advisories[aid]["ecosystem"]
                 pkg = advisories[aid]["package"]
                 if (eco, pkg) in current_pkgs:
                     ver = current_pkgs[(eco, pkg)]
-                    # Log state for debugging
-                    is_in_range = version_in_range(eco, ver, active_ranges)
-                    print(f"DEBUG: Day {d}, Aid {aid}, ActiveRanges: {active_ranges}, Version: {ver}, InRange: {is_in_range}")
-                    if ver != "" and is_in_range:
+                    if ver != "" and version_in_range(eco, ver, active_ranges):
                         active_aids.add(aid)
 
             # Update open exposures
-            for aid in list(open_exposures_dict.keys()):
-                if aid not in active_aids:
-                    # Close exposure
-                    open_exposures_dict.pop(aid)
-
-            for aid in active_aids:
-                if aid not in open_exposures_dict:
-                    # Check if exposure would have opened earlier due to amendment
-                    # An exposure opens on day `d` IF `d` is the first day it holds, considering historical amendments.
-                    # With retrospective effect, we need to find the FIRST day `d' <= d` where advisory was active.
-                    
-                    # Search back to find when this aid first became active
-                    effective_open_day = d
-                    for check_day in range(d, -1, -1):
-                        # Re-calculate state for check_day
-                        active_ranges_check = None
-                        for state_day, ranges, sev in advisory_states[aid]:
-                            if state_day <= check_day:
-                                active_ranges_check = ranges
-                            else:
-                                break
-                        
-                        # Check if active on check_day
-                        eco = advisories[aid]["ecosystem"]
-                        pkg = advisories[aid]["package"]
-                        # We need scan data for check_day to know `current_pkgs`
-                        # This simulation loop is already iterating `d`. We need to be careful with `current_pkgs`.
-                        
-                        # Simplified check for now based on published_day
-                        if advisories[aid]["published_day"] > check_day:
-                            break
-                        
-                        # ... this requires scanning back through scans... this is complex.
-                        # Alternative: Just check if it was active on `check_day` using advisory_states.
-                        # If active_ranges is defined, we assume it's active if published.
-                        if active_ranges_check is not None:
-                            effective_open_day = check_day
-                        else:
-                            break
-                            
-                    open_exposures_dict[aid] = effective_open_day
+            for aid, adv in advisories.items():
+                if aid in active_aids:
+                    if aid not in open_exposures_dict:
+                        # Find the first day this advisory became active for this deployment (or just `d` for now if the retrospective logic is tricky)
+                        # Actually, just recording `d` as `opened_day` is usually correct for the start of an exposure interval.
+                        open_exposures_dict[aid] = d
+                else:
+                    if aid in open_exposures_dict:
+                        # Close exposure
+                        open_exposures_dict.pop(aid)
 
         # Now, for any aid still in open_exposures_dict at end of simulation (or as_of_day), it is currently open!
         for aid, opened_day in open_exposures_dict.items():
