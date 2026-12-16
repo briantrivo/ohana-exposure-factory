@@ -709,6 +709,8 @@ async def test_import(request: Request):
             eco = adv.get("ecosystem", "plain")
             cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (adv["advisory_id"], eco, adv["package"], adv["ranges"], adv["severity"], adv["likelihood"], adv["published_day"], adv["exploited_day"]))
+            cur.execute("INSERT INTO advisory_amendments (advisory_id, day, ranges, severity) VALUES (?, ?, ?, ?)",
+                        (adv["advisory_id"], adv["published_day"], adv["ranges"], adv["severity"]))
         for sc in body.get("scans", []):
             cur.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)", (sc["deployment_id"], sc["day"], sc["packages"]))
         for p in body.get("plans", []):
@@ -1064,6 +1066,8 @@ async def post_advisories(request: Request, authorization: Optional[str] = Heade
 
     cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (aid, eco, pkg, json.dumps(ranges), severity, likelihood, day))
+    cur.execute("INSERT INTO advisory_amendments (advisory_id, day, ranges, severity) VALUES (?, ?, ?, ?)",
+                (aid, day, json.dumps(ranges), severity))
     conn.commit()
     conn.close()
 
@@ -1492,9 +1496,12 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
 
     cur.execute("SELECT * FROM advisory_amendments ORDER BY day ASC, id ASC")
-    amendments_by_adv = {}
+    advisory_states = {}
     for r in cur.fetchall():
-        amendments_by_adv.setdefault(r["advisory_id"], []).append(dict(r))
+        aid = r["advisory_id"]
+        ranges = json.loads(r["ranges"]) if r["ranges"] is not None else None
+        sev = r["severity"]
+        advisory_states.setdefault(aid, []).append((r["day"], ranges, sev))
 
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
@@ -1554,21 +1561,25 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     if adv["published_day"] > d:
                         continue
                     
-                    eff_ranges = json.loads(adv["ranges"])
-                    adv_amends = amendments_by_adv.get(aid, [])
-                    for am in adv_amends:
-                        if am["day"] <= d:
-                            if am["ranges"] is not None:
-                                eff_ranges = json.loads(am["ranges"])
+                    eff_ranges = None
+                    eff_sev = adv["severity"]
+                    # Get the latest state on or before day `d`
+                    for state_day, ranges, sev in advisory_states.get(aid, []):
+                        if state_day <= d:
+                            eff_ranges = ranges
+                            eff_sev = sev
+                        else:
+                            break
+                    
+                    if eff_ranges is None:
+                        continue
 
                     eco = adv["ecosystem"]
                     pkg = adv["package"]
                     if (eco, pkg) in current_pkgs:
                         ver = current_pkgs[(eco, pkg)]
-                        # print(f"DEBUG: d={d}, aid={aid}, pkg={eco} {pkg} ver={ver}, ranges={eff_ranges}")
                         if (eco, pkg, ver) not in yanks_set and version_in_range(eco, ver, eff_ranges):
                             active_today.add(aid)
-                            # print(f"DEBUG: d={d}, aid={aid} is active")
 
                 for aid in list(adv_current_open.keys()):
                     if aid not in active_today:
@@ -1598,11 +1609,12 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     
                     ver = current_pkgs.get((eco, pkg), "")
                     eff_sev = adv["severity"]
-                    adv_amends = amendments_by_adv.get(aid, [])
-                    for am in adv_amends:
-                        if am["day"] <= as_of_day:
-                            if am["severity"] is not None:
-                                eff_sev = am["severity"]
+                    for state_day, ranges, sev in advisory_states.get(aid, []):
+                        if state_day <= as_of_day:
+                            if sev is not None:
+                                eff_sev = sev
+                        else:
+                            break
 
                     fix_by = get_fix_by(eff_sev, opened_day)
                     exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
@@ -1744,7 +1756,7 @@ def validate_as_of(as_of: Optional[str]) -> Optional[int]:
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid as_of range: val={val}, max_day={max_day}, min_day={min_day}"}})
     return val
 
-def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+def _old_compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT * FROM deployments")
