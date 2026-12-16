@@ -2344,7 +2344,7 @@ class WithdrawalRequest(BaseModel):
 class AcceptanceRequest(BaseModel):
     deployment_id: str
     advisory_id: str
-    until: int
+    until_day: int
     day: int
 
 @app.post("/advisories/{advisory_id}/amendments")
@@ -2486,7 +2486,7 @@ async def post_acceptance(request: Request, authorization: Optional[str] = Heade
     except Exception as e:
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": str(e)}})
     
-    if data.until < data.day:
+    if data.until_day < data.day:
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "until cannot be before day"}})
     
     check_stale_time(data.day)
@@ -2523,7 +2523,7 @@ async def post_acceptance(request: Request, authorization: Optional[str] = Heade
     log_request("/acceptances", body, data.day)
     
     cur.execute("INSERT INTO acceptances (deployment_id, advisory_id, from_day, until_day, day) VALUES (?, ?, ?, ?, ?)",
-                (data.deployment_id, data.advisory_id, data.day, data.until, data.day))
+                (data.deployment_id, data.advisory_id, data.day, data.until_day, data.day))
     conn.commit()
     
     acceptance_id = cur.lastrowid
