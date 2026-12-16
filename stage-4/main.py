@@ -2616,7 +2616,10 @@ async def post_acceptance(request: Request, authorization: Optional[str] = Heade
             "deployment_id": acc["deployment_id"],
             "advisory_id": acc["advisory_id"],
             "from_day": acc["from_day"],
-            "until_day": acc["until_day"]
+            "until_day": acc["until_day"],
+            "from": acc["from_day"],
+            "until": acc["until_day"],
+            "day": acc["day"]
         }
     }
     save_idempotency(token_data["token"], idempotency_key, "/acceptances", body, 201, resp_content)
