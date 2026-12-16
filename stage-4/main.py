@@ -2192,7 +2192,6 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
 
         for key in releases_by_pkg:
             eco = key[0]
-            releases_by_pkg[key].sort(key=lambda v: (0, parse_wren(v)) if eco == 'wren' else (0, parse_heron(v)) if eco == 'heron' else (0, parse_crane(v)) if eco == 'crane' else (0, parse_plain(v)))
             # Wait, sorting helper using version_compare
             import functools
             releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
