@@ -2159,29 +2159,195 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
         cur.execute("SELECT * FROM deployments")
         deps_map = {r["deployment_id"]: dict(r) for r in cur.fetchall()}
         conn.close()
+
+        eligible_exposures = []
+        for e in exposures:
+            did = e["deployment_id"]
+            if did in frozen_deps:
+                continue
+            dep = deps_map.get(did)
+            if dep:
+                windows = json.loads(dep["windows"])
+                if (day % 7) in windows:
+                    eligible_exposures.append(e)
+
+        print(f"DEBUG: eligible_exposures count: {len(eligible_exposures)}")
+        eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
+
+        # Find releases for each package
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT ecosystem, package, version, day FROM releases WHERE day <= ?", (day,))
+        releases_rows = cur.fetchall()
+        conn.close()
+
+        releases_by_pkg = {} # (eco, pkg) -> list of versions sorted oldest to newest
+        for r in releases_rows:
+            eco = r["ecosystem"]
+            pkg = r["package"]
+            ver = r["version"]
+            if (eco, pkg, ver) in yanked_set:
+                continue
+            releases_by_pkg.setdefault((eco, pkg), []).append(ver)
+
+        for key in releases_by_pkg:
+            eco = key[0]
+            releases_by_pkg[key].sort(key=lambda v: (0, parse_wren(v)) if eco == 'wren' else (0, parse_heron(v)) if eco == 'heron' else (0, parse_crane(v)) if eco == 'crane' else (0, parse_plain(v)))
+            # Wait, sorting helper using version_compare
+            import functools
+            releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
+
+        # Get current deployment packages running
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT deployment_id, ecosystem, package, version FROM deployment_packages")
+        dep_pkgs_running = {} # (did, eco, pkg) -> version
+        for r in cur.fetchall():
+            dep_pkgs_running[(r["deployment_id"], r["ecosystem"], r["package"])] = r["version"]
+        conn.close()
+
+        upgrades = []
+        # Track upgraded (did, eco, pkg) in this plan
+        upgraded_in_plan = set()
         
-        # ... (rest of the function)
+        def update_running(u_list):
+            for u in u_list:
+                dep_pkgs_running[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
         
+        # Slot counting:
+        # Upgrades of one wren, heron, or crane package to the same version take one slot together across deployments.
+        # Each plain upgrade takes a slot of its own.
+        slot_keys = set() # for plain: (did, eco, pkg, ver); for others: (eco, pkg, ver)
+
+        def count_slots(current_ups):
+            s = set()
+            for u in current_ups:
+                eco = u.get("ecosystem", "plain")
+                if eco == "plain":
+                    s.add(("plain", u["deployment_id"], u["package"], u["version"]))
+                else:
+                    s.add((eco, u["package"], u["version"]))
+            return len(s)
+
+        for e in eligible_exposures:
+            did = e["deployment_id"]
+            eco = e["ecosystem"]
+            pkg = e["package"]
+            current_ver = dep_pkgs_running.get((did, eco, pkg))
+            if not current_ver:
+                continue
+
+            if (did, eco, pkg) in upgraded_in_plan:
+                continue
+
+            adv_id = e["advisory_id"]
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT ranges FROM advisories WHERE advisory_id = ?", (adv_id,))
+            adv_row = cur.fetchone()
+            conn.close()
+            if not adv_row:
+                continue
+            ranges = json.loads(adv_row["ranges"])
+
+            # Find oldest released version newer than current_ver that closes the exposure (i.e. outside every range of advisory)
+            rels = releases_by_pkg.get((eco, pkg), [])
+            target_ver = None
+            for r_ver in rels:
+                if version_compare(eco, r_ver, current_ver) > 0:
+                    if not version_in_range(eco, r_ver, ranges):
+                        target_ver = r_ver
+                        break
+
+            if target_ver is not None:
+                new_pkgs = dep_pkgs_running.copy()
+                for u in upgrades:
+                    new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
+                
+                deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
+                
+                conn_rule3 = get_db()
+                if check_rule_3(conn_rule3, {**deployment_pkgs, (eco, pkg): target_ver}, day):
+                    candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver}]
+                    if count_slots(upgrades + candidate_upgrades) <= slots:
+                        upgrades.extend(candidate_upgrades)
+                        update_running(candidate_upgrades)
+                        for u in candidate_upgrades:
+                            upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
+                else:
+                    resolved = try_resolve_upgrades(did, eco, pkg, target_ver, deployment_pkgs, day)
+                    if resolved and count_slots(upgrades + resolved) <= slots:
+                        upgrades.extend(resolved)
+                        update_running(resolved)
+                        for u in resolved:
+                            upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
+                conn_rule3.close()
+
+
+        # Second pass: if we have remaining slots, try to add other valid upgrades across eligible deployments
+        if len(upgrades) < slots:
+            for did, dep in deps_map.items():
+                if did in frozen_deps:
+                    continue
+                windows = json.loads(dep["windows"])
+                if (day % 7) not in windows:
+                    continue
+                for (d_id, eco, pkg), current_ver in dep_pkgs_running.items():
+                    if d_id != did:
+                        continue
+                    if (did, eco, pkg) in upgraded_in_plan:
+                        continue
+                    rels = releases_by_pkg.get((eco, pkg), [])
+                    for r_ver in rels:
+                        if version_compare(eco, r_ver, current_ver) > 0:
+                            new_pkgs = dep_pkgs_running.copy()
+                            for u in upgrades:
+                                new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
+                            new_pkgs[(did, eco, pkg)] = r_ver
+                            deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
+                            conn_r3 = get_db()
+                            if check_rule_3(conn_r3, deployment_pkgs, day):
+                                candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": r_ver}]
+                                if count_slots(upgrades + candidate_upgrades) <= slots:
+                                    upgrades.extend(candidate_upgrades)
+                                    update_running(candidate_upgrades)
+                                    upgraded_in_plan.add((did, eco, pkg))
+                                    conn_r3.close()
+                                    break
+                            conn_r3.close()
+                    if len(upgrades) >= slots:
+                        break
+                if len(upgrades) >= slots:
+                    break
+
+        # Sort upgrades by deployment_id, then ecosystem, then package
+        upgrades.sort(key=lambda x: (x["deployment_id"], x.get("ecosystem", "plain"), x["package"]))
+
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (day, slots, json.dumps(upgrades)))
+        conn.commit()
+        conn.close()
+
+        update_max_day_if_needed(day, 201)
+        resp = {
+            "plan": {
+                "day": day,
+                "slots": slots,
+                "upgrades": upgrades
+            }
+        }
+        print(f"DEBUG: post_plans resp: {resp}")
+        save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
+        print("DEBUG_PLAN: REACHED END")
+        return JSONResponse(status_code=201, content=resp)
+
     except Exception as e:
         import traceback
         tb = traceback.format_exc()
         error_msg = f"DEBUG: post_plans failed: {e}\n{tb}"
         print(error_msg)
         raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": error_msg, "traceback": tb}})
-
-    eligible_exposures = []
-    for e in exposures:
-        did = e["deployment_id"]
-        if did in frozen_deps:
-            continue
-        dep = deps_map.get(did)
-        if dep:
-            windows = json.loads(dep["windows"])
-            if (day % 7) in windows:
-                eligible_exposures.append(e)
-
-    print(f"DEBUG: eligible_exposures count: {len(eligible_exposures)}")
-    eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
 
 # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
 def get_exposure_weight(e, current_day, deps_map):
@@ -2200,175 +2366,6 @@ def get_exposure_weight(e, current_day, deps_map):
     exp_mult = 10 if e["exploited"] else 1
     over_mult = 5 if current_day > e["fix_by"] else 1
     return crit * sev * exp_mult * over_mult
-
-
-    # Find releases for each package
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT ecosystem, package, version, day FROM releases WHERE day <= ?", (day,))
-    releases_rows = cur.fetchall()
-    conn.close()
-
-    releases_by_pkg = {} # (eco, pkg) -> list of versions sorted oldest to newest
-    for r in releases_rows:
-        eco = r["ecosystem"]
-        pkg = r["package"]
-        ver = r["version"]
-        if (eco, pkg, ver) in yanked_set:
-            continue
-        releases_by_pkg.setdefault((eco, pkg), []).append(ver)
-
-    for key in releases_by_pkg:
-        eco = key[0]
-        releases_by_pkg[key].sort(key=lambda v: (0, parse_wren(v)) if eco == 'wren' else (0, parse_heron(v)) if eco == 'heron' else (0, parse_crane(v)) if eco == 'crane' else (0, parse_plain(v)))
-        # Wait, sorting helper using version_compare
-        import functools
-        releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
-
-    # Get current deployment packages running
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT deployment_id, ecosystem, package, version FROM deployment_packages")
-    dep_pkgs_running = {} # (did, eco, pkg) -> version
-    for r in cur.fetchall():
-        dep_pkgs_running[(r["deployment_id"], r["ecosystem"], r["package"])] = r["version"]
-    conn.close()
-
-    upgrades = []
-    # Track upgraded (did, eco, pkg) in this plan
-    upgraded_in_plan = set()
-    
-    def update_running(u_list):
-        for u in u_list:
-            dep_pkgs_running[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
-    
-    # Slot counting:
-    # Upgrades of one wren, heron, or crane package to the same version take one slot together across deployments.
-    # Each plain upgrade takes a slot of its own.
-    slot_keys = set() # for plain: (did, eco, pkg, ver); for others: (eco, pkg, ver)
-
-    def count_slots(current_ups):
-        s = set()
-        for u in current_ups:
-            eco = u.get("ecosystem", "plain")
-            if eco == "plain":
-                s.add(("plain", u["deployment_id"], u["package"], u["version"]))
-            else:
-                s.add((eco, u["package"], u["version"]))
-        return len(s)
-
-    for e in eligible_exposures:
-        did = e["deployment_id"]
-        eco = e["ecosystem"]
-        pkg = e["package"]
-        current_ver = dep_pkgs_running.get((did, eco, pkg))
-        if not current_ver:
-            continue
-
-        if (did, eco, pkg) in upgraded_in_plan:
-            continue
-
-        adv_id = e["advisory_id"]
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT ranges FROM advisories WHERE advisory_id = ?", (adv_id,))
-        adv_row = cur.fetchone()
-        conn.close()
-        if not adv_row:
-            continue
-        ranges = json.loads(adv_row["ranges"])
-
-        # Find oldest released version newer than current_ver that closes the exposure (i.e. outside every range of advisory)
-        rels = releases_by_pkg.get((eco, pkg), [])
-        target_ver = None
-        for r_ver in rels:
-            if version_compare(eco, r_ver, current_ver) > 0:
-                if not version_in_range(eco, r_ver, ranges):
-                    target_ver = r_ver
-                    break
-
-        if target_ver is not None:
-            new_pkgs = dep_pkgs_running.copy()
-            for u in upgrades:
-                new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
-            
-            deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
-            
-            conn_rule3 = get_db()
-            if check_rule_3(conn_rule3, {**deployment_pkgs, (eco, pkg): target_ver}, day):
-                candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver}]
-                if count_slots(upgrades + candidate_upgrades) <= slots:
-                    upgrades.extend(candidate_upgrades)
-                    update_running(candidate_upgrades)
-                    for u in candidate_upgrades:
-                        upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
-            else:
-                resolved = try_resolve_upgrades(did, eco, pkg, target_ver, deployment_pkgs, day)
-                if resolved and count_slots(upgrades + resolved) <= slots:
-                    upgrades.extend(resolved)
-                    update_running(resolved)
-                    for u in resolved:
-                        upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
-            conn_rule3.close()
-
-
-    # Second pass: if we have remaining slots, try to add other valid upgrades across eligible deployments
-    if len(upgrades) < slots:
-        for did, dep in deps_map.items():
-            if did in frozen_deps:
-                continue
-            windows = json.loads(dep["windows"])
-            if (day % 7) not in windows:
-                continue
-            for (d_id, eco, pkg), current_ver in dep_pkgs_running.items():
-                if d_id != did:
-                    continue
-                if (did, eco, pkg) in upgraded_in_plan:
-                    continue
-                rels = releases_by_pkg.get((eco, pkg), [])
-                for r_ver in rels:
-                    if version_compare(eco, r_ver, current_ver) > 0:
-                        new_pkgs = dep_pkgs_running.copy()
-                        for u in upgrades:
-                            new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
-                        new_pkgs[(did, eco, pkg)] = r_ver
-                        deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
-                        conn_r3 = get_db()
-                        if check_rule_3(conn_r3, deployment_pkgs, day):
-                            candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": r_ver}]
-                            if count_slots(upgrades + candidate_upgrades) <= slots:
-                                upgrades.extend(candidate_upgrades)
-                                update_running(candidate_upgrades)
-                                upgraded_in_plan.add((did, eco, pkg))
-                                conn_r3.close()
-                                break
-                        conn_r3.close()
-                if len(upgrades) >= slots:
-                    break
-            if len(upgrades) >= slots:
-                break
-
-    # Sort upgrades by deployment_id, then ecosystem, then package
-    upgrades.sort(key=lambda x: (x["deployment_id"], x.get("ecosystem", "plain"), x["package"]))
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (day, slots, json.dumps(upgrades)))
-    conn.commit()
-    conn.close()
-
-    update_max_day_if_needed(day, 201)
-    resp = {
-        "plan": {
-            "day": day,
-            "slots": slots,
-            "upgrades": upgrades
-        }
-    }
-    print(f"DEBUG: post_plans resp: {resp}")
-    save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
-    print("DEBUG_PLAN: REACHED END")
-    return JSONResponse(status_code=201, content=resp)
 
 @app.get("/summary")
 def get_summary(as_of: Optional[str] = None, authorization: Optional[str] = Header(None)):
