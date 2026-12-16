@@ -606,6 +606,8 @@ async def test_reset(request: Request):
     cur.execute("DELETE FROM plans")
     cur.execute("DELETE FROM yanks")
     cur.execute("DELETE FROM freezes")
+    cur.execute("DELETE FROM advisory_amendments")
+    cur.execute("DELETE FROM acceptances")
     cur.execute("DELETE FROM idempotency")
     cur.execute("DELETE FROM deployment_history")
     cur.execute("UPDATE meta SET value = '0' WHERE key = 'max_accepted_day'")
@@ -739,7 +741,7 @@ async def test_import(request: Request):
     conn.close()
     return Response(status_code=204)
 
-@app.post("/tokens")
+@app.post("/tokens", status_code=201)
 async def post_tokens(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "ops":
@@ -837,7 +839,7 @@ async def post_tokens(request: Request, authorization: Optional[str] = Header(No
     save_idempotency(caller["token"], idempotency_key, "/tokens", body, 200, resp_content)
     return resp_content
 
-@app.post("/releases")
+@app.post("/releases", status_code=201)
 async def post_releases(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "feed":
@@ -966,7 +968,7 @@ async def post_yanks(request: Request, authorization: Optional[str] = Header(Non
     save_idempotency(caller["token"], idempotency_key, "/yanks", body, 200, resp)
     return resp
 
-@app.post("/freezes")
+@app.post("/freezes", status_code=201)
 async def post_freezes(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] not in ("team", "ops"):
@@ -1013,7 +1015,7 @@ async def post_freezes(request: Request, authorization: Optional[str] = Header(N
     save_idempotency(caller["token"], idempotency_key, "/freezes", body, 201, resp)
     return JSONResponse(status_code=201, content=resp)
 
-@app.post("/advisories")
+@app.post("/advisories", status_code=201)
 async def post_advisories(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "feed":
@@ -1565,6 +1567,7 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     eff_sev = adv["severity"]
                     # Get the latest state on or before day `d`
                     for state_day, ranges, sev in advisory_states.get(aid, []):
+                        print(f"DEBUG loop: d={d}, state_day={state_day}")
                         if state_day <= d:
                             eff_ranges = ranges
                             eff_sev = sev
@@ -1578,7 +1581,10 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                     pkg = adv["package"]
                     if (eco, pkg) in current_pkgs:
                         ver = current_pkgs[(eco, pkg)]
-                        if (eco, pkg, ver) not in yanks_set and version_in_range(eco, ver, eff_ranges):
+                        in_rng = version_in_range(eco, ver, eff_ranges)
+                        if in_rng:
+                            print(f"DEBUG: Active! did={did}, d={d}, aid={aid}, ver={ver}, eff_ranges={eff_ranges}")
+                        if (eco, pkg, ver) not in yanks_set and in_rng:
                             active_today.add(aid)
 
                 for aid in list(adv_current_open.keys()):
@@ -2101,8 +2107,9 @@ def try_resolve_upgrades(did, eco, base_pkg, base_ver, initial_deployment_pkgs, 
     conn_chk.close()
     return None
 
-@app.post("/plans")
+@app.post("/plans", status_code=201)
 async def post_plans(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    print("DEBUG_PLAN: ENTER post_plans")
     try:
         caller = authenticate(authorization)
         if caller["role"] != "ops":
@@ -2360,6 +2367,7 @@ def get_exposure_weight(e, current_day, deps_map):
     }
     print(f"DEBUG: post_plans resp: {resp}")
     save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
+    print("DEBUG_PLAN: REACHED END")
     return JSONResponse(status_code=201, content=resp)
 
 @app.get("/summary")
@@ -2550,7 +2558,7 @@ async def post_advisory_withdrawal(advisory_id: str, request: Request, authoriza
     update_max_day_if_needed(data.day, 200)
     return resp_content
 
-@app.post("/acceptances")
+@app.post("/acceptances", status_code=201)
 async def post_acceptance(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     token_data = authenticate(authorization)
     try:
