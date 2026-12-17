@@ -1504,6 +1504,8 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
         ranges = json.loads(r["ranges"]) if r["ranges"] is not None else None
         sev = r["severity"]
         advisory_states.setdefault(aid, []).append((r["day"], ranges, sev))
+    
+    print(f"DEBUG: advisory_states keys: {advisory_states.keys()}")
 
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
@@ -1542,9 +1544,13 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
         adv_current_open = {}
 
         for d in range(as_of_day + 1):
+            # Check scans on day d
             while scan_idx < len(dep_scans) and dep_scans[scan_idx]["day"] == d:
                 sc = dep_scans[scan_idx]
-                current_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                new_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                with open("debug_trace.log", "a") as f:
+                    f.write(f"DEBUG: Scan on day {d} for {did}, packages updated: {current_pkgs} -> {new_pkgs}\n")
+                current_pkgs = new_pkgs
                 scan_idx += 1
 
             if d in plan_by_day:
@@ -1553,48 +1559,46 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                         eco = up.get("ecosystem", "plain")
                         pkg = up["package"]
                         ver = up["version"]
+                        with open("debug_trace.log", "a") as f:
+                            f.write(f"DEBUG: Plan upgrade on day {d} for {did}, {eco}/{pkg}: {current_pkgs.get((eco, pkg))} -> {ver}\n")
                         current_pkgs[(eco, pkg)] = ver
 
-            if (d % 7) in windows:
-                active_today = set()
-                for aid, adv in advisories.items():
-                    if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
-                        continue
-                    if adv["published_day"] > d:
-                        continue
-                    
-                    eff_ranges = None
-                    eff_sev = adv["severity"]
-                    # Get the latest state on or before day `d`
-                    for state_day, ranges, sev in advisory_states.get(aid, []):
-                        print(f"DEBUG loop: d={d}, state_day={state_day}")
-                        if state_day <= d:
-                            eff_ranges = ranges
-                            eff_sev = sev
-                        else:
-                            break
-                    
-                    if eff_ranges is None:
-                        continue
+            active_today = set()
+            for aid, adv in advisories.items():
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
+                    continue
+                if adv["published_day"] > d:
+                    continue
+                
+                eff_ranges = None
+                eff_sev = adv["severity"]
+                # Get the latest state on or before day `d`
+                for state_day, ranges, sev in advisory_states.get(aid, []):
+                    if state_day <= d:
+                        eff_ranges = ranges
+                        eff_sev = sev
+                    else:
+                        break
+                
+                if eff_ranges is None:
+                    continue
 
-                    eco = adv["ecosystem"]
-                    pkg = adv["package"]
-                    if (eco, pkg) in current_pkgs:
-                        ver = current_pkgs[(eco, pkg)]
-                        in_rng = version_in_range(eco, ver, eff_ranges)
-                        if in_rng:
-                            print(f"DEBUG: Active! did={did}, d={d}, aid={aid}, ver={ver}, eff_ranges={eff_ranges}")
-                        if (eco, pkg, ver) not in yanks_set and in_rng:
-                            active_today.add(aid)
+                eco = adv["ecosystem"]
+                pkg = adv["package"]
+                if (eco, pkg) in current_pkgs:
+                    ver = current_pkgs[(eco, pkg)]
+                    in_rng = version_in_range(eco, ver, eff_ranges)
+                    if (eco, pkg, ver) not in yanks_set and in_rng:
+                        active_today.add(aid)
 
-                for aid in list(adv_current_open.keys()):
-                    if aid not in active_today:
-                        opened = adv_current_open.pop(aid)
-                        adv_intervals.setdefault(aid, []).append({"opened_day": opened, "closed_day": d - 1})
+            for aid in list(adv_current_open.keys()):
+                if aid not in active_today:
+                    opened = adv_current_open.pop(aid)
+                    adv_intervals.setdefault(aid, []).append({"opened_day": opened, "closed_day": d - 1})
 
-                for aid in active_today:
-                    if aid not in adv_current_open:
-                        adv_current_open[aid] = d
+            for aid in active_today:
+                if aid not in adv_current_open:
+                    adv_current_open[aid] = d
 
         for aid, opened in adv_current_open.items():
             adv_intervals.setdefault(aid, []).append({"opened_day": opened, "closed_day": None})
@@ -1875,8 +1879,12 @@ def _old_compute_open_exposures(as_of_day: int, team_filter: Optional[str] = Non
                 pkg = advisories[aid]["package"]
                 if (eco, pkg) in current_pkgs:
                     ver = current_pkgs[(eco, pkg)]
-                    if ver != "" and version_in_range(eco, ver, active_ranges):
+                    in_range = version_in_range(eco, ver, active_ranges)
+                    print(f"DEBUG_SIM: d={d}, aid={aid}, ver={ver}, in_range={in_range}")
+                    if ver != "" and in_range:
                         active_aids.add(aid)
+                else:
+                    print(f"DEBUG_SIM: d={d}, aid={aid}, eco={eco}, pkg={pkg} not in current_pkgs={current_pkgs}")
 
             # Update open exposures
             for aid in list(open_exposures_dict.keys()):
@@ -2150,7 +2158,13 @@ async def post_plans(request: Request, authorization: Optional[str] = Header(Non
 
         # Compute open exposures as of plan day
         print(f"DEBUG: Calling compute_open_exposures({day})")
-        exposures = compute_open_exposures(day)
+        try:
+            exposures = compute_open_exposures(day)
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"ERROR: compute_open_exposures({day}) failed: {e}\n{tb}")
+            raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": str(e), "traceback": tb}})
         print(f"DEBUG: compute_open_exposures returned {len(exposures)} exposures")
         # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
         # Windows check: (day % 7) in windows
