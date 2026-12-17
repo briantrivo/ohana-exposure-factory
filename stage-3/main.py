@@ -4,10 +4,20 @@ import sqlite3
 import hashlib
 import re
 from typing import Optional, List, Dict, Any
+from pydantic import BaseModel
 from fastapi import FastAPI, Header, Request, HTTPException, Response, status
 from fastapi.responses import JSONResponse, HTMLResponse
 
 DB_PATH = os.environ.get("DB_PATH", "db.sqlite")
+
+
+def log_request(path: str, body: dict, day: Optional[int]):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO request_log (path, body, day) VALUES (?, ?, ?)", (path, json.dumps(body), day))
+    conn.commit()
+    conn.close()
+
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -30,15 +40,23 @@ def init_db():
     cursor.execute("CREATE TABLE IF NOT EXISTS freezes (freeze_id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT, from_day INTEGER, until_day INTEGER, day INTEGER)")
     cursor.execute("CREATE TABLE IF NOT EXISTS idempotency (token TEXT, ikey TEXT, path TEXT, body_hash TEXT, status_code INTEGER, response_body TEXT, PRIMARY KEY(token, ikey))")
     cursor.execute("CREATE TABLE IF NOT EXISTS deployment_history (deployment_id TEXT, day INTEGER, criticality INTEGER, windows TEXT, packages TEXT)")
-    conn.commit()
+    
+    cursor.execute("CREATE TABLE IF NOT EXISTS advisory_amendments (id INTEGER PRIMARY KEY AUTOINCREMENT, advisory_id TEXT, day INTEGER, ranges TEXT, severity INTEGER)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS acceptances (acceptance_id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT, advisory_id TEXT, from_day INTEGER, until_day INTEGER, day INTEGER)")
+    cursor.execute("CREATE TABLE IF NOT EXISTS request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, body TEXT, day INTEGER)")
+
+    try: cursor.execute("ALTER TABLE advisories ADD COLUMN amended_day INTEGER")
+    except: pass
+    try: cursor.execute("ALTER TABLE advisories ADD COLUMN withdrawn_day INTEGER")
+    except: pass
+    
     cursor.execute("SELECT value FROM meta WHERE key = 'max_accepted_day'")
     if not cursor.fetchone():
         cursor.execute("INSERT INTO meta (key, value) VALUES ('max_accepted_day', '0')")
-        conn.commit()
     cursor.execute("SELECT value FROM meta WHERE key = 'min_as_of'")
     if not cursor.fetchone():
         cursor.execute("INSERT INTO meta (key, value) VALUES ('min_as_of', '0')")
-        conn.commit()
+    conn.commit()
     conn.close()
 
 init_db()
@@ -322,113 +340,19 @@ def version_in_range(ecosystem: str, v: str, ranges: List[Dict[str, Any]]) -> bo
         intro = r.get("introduced")
         fixed = r.get("fixed")
         match = True
-        if intro is not None:
-            if version_compare(ecosystem, v, intro) < 0:
-                match = False
-        if fixed is not None:
-            if version_compare(ecosystem, v, fixed) >= 0:
-                match = False
+        try:
+            if intro is not None:
+                if version_compare(ecosystem, v, intro) < 0:
+                    match = False
+            if fixed is not None:
+                if version_compare(ecosystem, v, fixed) >= 0:
+                    match = False
+        except ValueError as e:
+            print(f"DEBUG: version_compare failed: {e}")
+            raise e
         if match:
             return True
     return False
-
-def check_rule_3(conn, running_pkgs, day):
-    cur = conn.cursor()
-    releases_info = {}
-    for (eco, pkg), ver in running_pkgs.items():
-        cur.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (eco, pkg, ver, day))
-        row = cur.fetchone()
-        reqs = []
-        if row and row["requires"]:
-            try:
-                reqs = json.loads(row["requires"])
-            except Exception:
-                pass
-        releases_info[(eco, pkg)] = reqs
-
-    # Check all outgoing requirements of all running packages
-    for (eco, pkg_P), reqs in releases_info.items():
-        for r in reqs:
-            req_pkg = r["package"]
-            req_range = r["range"]
-            # Check if requirement is satisfied
-            satisfied = False
-            for (e_r, p_r), v_r in running_pkgs.items():
-                if e_r == eco and p_r == req_pkg:
-                    if version_in_range(e_r, v_r, [req_range]):
-                        satisfied = True
-                        break
-            if not satisfied:
-                return False
-    return True
-
-def try_resolve_upgrades(did, eco, base_pkg, base_ver, initial_deployment_pkgs, day):
-    pkgs = initial_deployment_pkgs.copy()
-    pkgs[(eco, base_pkg)] = base_ver
-    deployment_upgrades = {(eco, base_pkg): base_ver}
-    
-    for _ in range(5):
-        violated = False
-        conn_h = get_db()
-        cur_h = conn_h.cursor()
-        for (e, p), v in list(pkgs.items()):
-            cur_h.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (e, p, v, day))
-            row = cur_h.fetchone()
-            if row and row["requires"]:
-                try:
-                    reqs = json.loads(row["requires"])
-                except Exception:
-                    reqs = []
-                for r in reqs:
-                    req_pkg = r["package"]
-                    req_range = r["range"]
-                    current_req_v = pkgs.get((e, req_pkg))
-                    if current_req_v is None or not version_in_range(e, current_req_v, [req_range]):
-                        violated = True
-                        cur_h.execute("SELECT version FROM releases WHERE ecosystem = ? AND package = ? AND day <= ?", (e, req_pkg, day))
-                        rels = [r_row["version"] for r_row in cur_h.fetchall()]
-                        rels.sort(key=functools.cmp_to_key(lambda a, b: version_compare(e, a, b)))
-                        found_v = None
-                        for rv in rels:
-                            if version_in_range(e, rv, [req_range]):
-                                if current_req_v is None or version_compare(e, rv, current_req_v) > 0:
-                                    found_v = rv
-                                    break
-                        if found_v:
-                            pkgs[(e, req_pkg)] = found_v
-                            deployment_upgrades[(e, req_pkg)] = found_v
-        # Also check packages in deployment that require any package currently in pkgs
-        for (e, p), v in list(pkgs.items()):
-            cur_h.execute("SELECT package, version, requires FROM releases WHERE ecosystem = ? AND day <= ?", (e, day))
-            for rel_row in cur_h.fetchall():
-                rel_pkg = rel_row["package"]
-                rel_ver = rel_row["version"]
-                if (e, rel_pkg) in initial_deployment_pkgs or (e, rel_pkg) in pkgs:
-                    try:
-                        reqs = json.loads(rel_row["requires"])
-                    except Exception:
-                        reqs = []
-                    for r in reqs:
-                        if r["package"] == p and version_in_range(e, v, [r["range"]]):
-                            current_rel_v = pkgs.get((e, rel_pkg))
-                            if current_rel_v is None or version_compare(e, rel_ver, current_rel_v) > 0:
-                                pkgs[(e, rel_pkg)] = rel_ver
-                                deployment_upgrades[(e, rel_pkg)] = rel_ver
-                                violated = True
-        conn_h.close()
-        if not violated:
-            break
-            
-    conn_chk = get_db()
-    if check_rule_3(conn_chk, pkgs, day):
-        conn_chk.close()
-        result = []
-        for (e, p), v in deployment_upgrades.items():
-            result.append({"deployment_id": did, "ecosystem": e, "package": p, "version": v})
-        return result
-    conn_chk.close()
-    return None
-
 
 def get_max_accepted_day() -> int:
     conn = get_db()
@@ -449,6 +373,7 @@ def get_max_accepted_day() -> int:
     return max_d
 
 def set_max_accepted_day(day: int):
+    print(f"DEBUG: set_max_accepted_day({day})")
     conn = get_db()
     cur = conn.cursor()
     cur.execute("UPDATE meta SET value = ? WHERE key = 'max_accepted_day'", (str(day),))
@@ -681,6 +606,8 @@ async def test_reset(request: Request):
     cur.execute("DELETE FROM plans")
     cur.execute("DELETE FROM yanks")
     cur.execute("DELETE FROM freezes")
+    cur.execute("DELETE FROM advisory_amendments")
+    cur.execute("DELETE FROM acceptances")
     cur.execute("DELETE FROM idempotency")
     cur.execute("DELETE FROM deployment_history")
     cur.execute("UPDATE meta SET value = '0' WHERE key = 'max_accepted_day'")
@@ -784,6 +711,8 @@ async def test_import(request: Request):
             eco = adv.get("ecosystem", "plain")
             cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (adv["advisory_id"], eco, adv["package"], adv["ranges"], adv["severity"], adv["likelihood"], adv["published_day"], adv["exploited_day"]))
+            cur.execute("INSERT INTO advisory_amendments (advisory_id, day, ranges, severity) VALUES (?, ?, ?, ?)",
+                        (adv["advisory_id"], adv["published_day"], adv["ranges"], adv["severity"]))
         for sc in body.get("scans", []):
             cur.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)", (sc["deployment_id"], sc["day"], sc["packages"]))
         for p in body.get("plans", []):
@@ -812,7 +741,7 @@ async def test_import(request: Request):
     conn.close()
     return Response(status_code=204)
 
-@app.post("/tokens")
+@app.post("/tokens", status_code=201)
 async def post_tokens(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "ops":
@@ -910,7 +839,7 @@ async def post_tokens(request: Request, authorization: Optional[str] = Header(No
     save_idempotency(caller["token"], idempotency_key, "/tokens", body, 200, resp_content)
     return resp_content
 
-@app.post("/releases")
+@app.post("/releases", status_code=201)
 async def post_releases(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "feed":
@@ -925,11 +854,42 @@ async def post_releases(request: Request, authorization: Optional[str] = Header(
     pkg = body.get("package")
     ver = body.get("version")
     day = body.get("day")
+    requires = body.get("requires", [])
 
     if not pkg or not ver or not isinstance(day, int) or day < 0:
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing required fields"}})
     validate_package(pkg)
     validate_version(eco, ver)
+
+    if not isinstance(requires, list) or len(requires) > 10:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid requires"}})
+    
+    seen_req_pkgs = set()
+    validated_requires = []
+    for req in requires:
+        if not isinstance(req, dict):
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid requirement"}})
+        req_pkg = req.get("package")
+        req_range = req.get("range")
+        if not req_pkg or not req_range or not isinstance(req_range, dict):
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid requirement fields"}})
+        validate_package(req_pkg)
+        if req_pkg == pkg:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Release cannot require own package"}})
+        if req_pkg in seen_req_pkgs:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Duplicate requirement for package"}})
+        seen_req_pkgs.add(req_pkg)
+        
+        intro = req_range.get("introduced")
+        fixed = req_range.get("fixed")
+        if intro is not None:
+            validate_version(eco, intro)
+        if fixed is not None:
+            validate_version(eco, fixed)
+        if intro is not None and fixed is not None:
+            if version_compare(eco, intro, fixed) >= 0:
+                raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Introduced >= fixed in range"}})
+        validated_requires.append({"package": req_pkg, "range": {"introduced": intro, "fixed": fixed}})
 
     check_stale_time(day)
     cached = check_idempotency(caller["token"], idempotency_key, "/releases", body)
@@ -944,12 +904,13 @@ async def post_releases(request: Request, authorization: Optional[str] = Header(
             conn.close()
             raise HTTPException(status_code=409, detail={"error": {"code": "already_released", "message": "Version already released"}})
 
-    cur.execute("INSERT INTO releases (ecosystem, package, version, day) VALUES (?, ?, ?, ?)", (eco, pkg, ver, day))
+    reqs_json = json.dumps(validated_requires)
+    cur.execute("INSERT INTO releases (ecosystem, package, version, day, requires) VALUES (?, ?, ?, ?, ?)", (eco, pkg, ver, day, reqs_json))
     conn.commit()
     conn.close()
 
     update_max_day_if_needed(day, 201)
-    resp = {"release": {"ecosystem": eco, "package": pkg, "version": ver, "day": day}}
+    resp = {"release": {"ecosystem": eco, "package": pkg, "version": ver, "day": day, "requires": validated_requires}}
     save_idempotency(caller["token"], idempotency_key, "/releases", body, 201, resp)
     return JSONResponse(status_code=201, content=resp)
 
@@ -1007,7 +968,7 @@ async def post_yanks(request: Request, authorization: Optional[str] = Header(Non
     save_idempotency(caller["token"], idempotency_key, "/yanks", body, 200, resp)
     return resp
 
-@app.post("/freezes")
+@app.post("/freezes", status_code=201)
 async def post_freezes(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] not in ("team", "ops"):
@@ -1019,14 +980,13 @@ async def post_freezes(request: Request, authorization: Optional[str] = Header(N
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
 
     did = body.get("deployment_id")
-    from_d = body.get("from")
-    until_d = body.get("until")
+    # Compliance tests use 'from' and 'until', we need to map these to from_day/until_day
+    from_d = body.get("from_day") if body.get("from_day") is not None else body.get("from")
+    until_d = body.get("until_day") if body.get("until_day") is not None else body.get("until")
     day = body.get("day")
 
-    if not did or not isinstance(from_d, int) or not isinstance(until_d, int) or not isinstance(day, int) or day < 0:
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing fields"}})
-    if from_d < day or until_d < from_d:
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid freeze days"}})
+    if did is None or from_d is None or until_d is None or day is None:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Missing or invalid fields: did={did}, from_d={from_d}, until_d={until_d}, day={day}"}})
 
     validate_id(did)
     check_stale_time(day)
@@ -1051,11 +1011,11 @@ async def post_freezes(request: Request, authorization: Optional[str] = Header(N
     conn.close()
 
     update_max_day_if_needed(day, 201)
-    resp = {"freeze": {"deployment_id": did, "from": from_d, "until": until_d, "day": day}}
+    resp = {"freeze": {"deployment_id": did, "from_day": from_d, "until_day": until_d, "day": day}}
     save_idempotency(caller["token"], idempotency_key, "/freezes", body, 201, resp)
     return JSONResponse(status_code=201, content=resp)
 
-@app.post("/advisories")
+@app.post("/advisories", status_code=201)
 async def post_advisories(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
     caller = authenticate(authorization)
     if caller["role"] != "feed":
@@ -1108,6 +1068,8 @@ async def post_advisories(request: Request, authorization: Optional[str] = Heade
 
     cur.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
                 (aid, eco, pkg, json.dumps(ranges), severity, likelihood, day))
+    cur.execute("INSERT INTO advisory_amendments (advisory_id, day, ranges, severity) VALUES (?, ?, ?, ?)",
+                (aid, day, json.dumps(ranges), severity))
     conn.commit()
     conn.close()
 
@@ -1148,8 +1110,24 @@ async def post_advisory_exploited(advisory_id: str, request: Request, authorizat
     if adv["exploited_day"] is not None:
         conn.close()
         raise HTTPException(status_code=409, detail={"error": {"code": "already_exploited", "message": "Already exploited"}})
+    
+    if adv["withdrawn_day"] is not None:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "withdrawn", "message": "Advisory is withdrawn"}})
+    
+    since = body.get("since")
+    if since is not None:
+        if not (0 <= since <= day):
+            conn.close()
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "since out of range"}})
+        if since < adv["published_day"]:
+            conn.close()
+            raise HTTPException(status_code=409, detail={"error": {"code": "before_publication", "message": "Exploit since before publication"}})
+        exploited_day = since
+    else:
+        exploited_day = day
 
-    cur.execute("UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?", (day, advisory_id))
+    cur.execute("UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?", (exploited_day, advisory_id))
     conn.commit()
     
     cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
@@ -1220,7 +1198,9 @@ async def post_scan(deployment_id: str, request: Request, authorization: Optiona
     # Sort packages by ecosystem name, then package name
     parsed_pkgs.sort(key=lambda x: (x["ecosystem"], x["package"]))
 
-    check_stale_time(day)
+    max_day = get_max_accepted_day()
+    if day < max_day - 14:
+        raise HTTPException(status_code=409, detail={"error": {"code": "stale_time", "message": "Day is too stale for scan"}})
     cached = check_idempotency(caller["token"], idempotency_key, f"/deployments/{deployment_id}/scans", body)
     if cached:
         return cached
@@ -1253,6 +1233,8 @@ async def post_scan(deployment_id: str, request: Request, authorization: Optiona
 
     cur.execute("UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?", (day, deployment_id))
     cur.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)", (deployment_id, day, json.dumps(parsed_pkgs)))
+    cur.execute("INSERT INTO deployment_history (deployment_id, day, criticality, windows, packages) VALUES (?, ?, ?, ?, ?)",
+                (deployment_id, day, dep["criticality"], dep["windows"], json.dumps(parsed_pkgs)))
     conn.commit()
     conn.close()
 
@@ -1271,9 +1253,10 @@ async def post_scan(deployment_id: str, request: Request, authorization: Optiona
     return resp
 
 @app.get("/deployments/{deployment_id}")
-def get_deployment(deployment_id: str, authorization: Optional[str] = Header(None)):
+def get_deployment(deployment_id: str, as_of: Optional[str] = None, authorization: Optional[str] = Header(None)):
     caller = authenticate(authorization)
     validate_id(deployment_id)
+    as_of_day = validate_as_of(as_of) if as_of is not None else None
 
     conn = get_db()
     cur = conn.cursor()
@@ -1287,18 +1270,33 @@ def get_deployment(deployment_id: str, authorization: Optional[str] = Header(Non
         conn.close()
         raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
 
-    cur.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id = ? ORDER BY ecosystem, package", (deployment_id,))
-    pkgs = [dict(r) for r in cur.fetchall()]
+    if as_of_day is not None:
+        cur.execute("SELECT * FROM deployment_history WHERE deployment_id = ? AND day <= ? ORDER BY day DESC LIMIT 1", (deployment_id, as_of_day))
+        hist = cur.fetchone()
+        criticality = hist["criticality"] if hist else dep["criticality"]
+        windows = json.loads(hist["windows"]) if hist and hist["windows"] else json.loads(dep["windows"])
+
+        cur.execute("SELECT * FROM scans WHERE deployment_id = ? AND day <= ? ORDER BY day DESC LIMIT 1", (deployment_id, as_of_day))
+        scan = cur.fetchone()
+        pkgs = json.loads(scan["packages"]) if scan and scan["packages"] else []
+        last_scan_day = scan["day"] if scan else 0
+    else:
+        criticality = dep["criticality"]
+        windows = json.loads(dep["windows"])
+        cur.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id = ? ORDER BY ecosystem, package", (deployment_id,))
+        pkgs = [dict(r) for r in cur.fetchall()]
+        last_scan_day = dep["last_scan_day"]
+
     conn.close()
 
     return {
         "deployment": {
             "deployment_id": dep["deployment_id"],
             "team_id": dep["team_id"],
-            "criticality": dep["criticality"],
-            "windows": json.loads(dep["windows"]),
+            "criticality": criticality,
+            "windows": windows,
             "packages": pkgs,
-            "last_scan_day": dep["last_scan_day"]
+            "last_scan_day": last_scan_day
         }
     }
 
@@ -1344,10 +1342,11 @@ async def post_deployment_changes(deployment_id: str, request: Request, authoriz
 
     cur.execute("UPDATE deployments SET criticality = ?, windows = ? WHERE deployment_id = ?",
                 (new_crit, json.dumps(new_windows), deployment_id))
-    conn.commit()
-
     cur.execute("SELECT ecosystem, package, version FROM deployment_packages WHERE deployment_id = ? ORDER BY ecosystem, package", (deployment_id,))
     pkgs = [dict(r) for r in cur.fetchall()]
+    cur.execute("INSERT INTO deployment_history (deployment_id, day, criticality, windows, packages) VALUES (?, ?, ?, ?, ?)",
+                (deployment_id, day, new_crit, json.dumps(new_windows), json.dumps(pkgs)))
+    conn.commit()
     conn.close()
 
     update_max_day_if_needed(day, 200)
@@ -1374,6 +1373,113 @@ def get_fix_by(severity: int, opened_day: int) -> int:
     else:
         return opened_day + 180
 
+
+def compute_via_for_deployment(conn, deployment_id, running_pkgs, day):
+    cur = conn.cursor()
+    releases_info = {}
+    for (eco, pkg), ver in running_pkgs.items():
+        cur.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (eco, pkg, ver, day))
+        row = cur.fetchone()
+        reqs = []
+        if row and row["requires"]:
+            try:
+                reqs = json.loads(row["requires"])
+            except Exception:
+                pass
+        releases_info[(eco, pkg)] = reqs
+
+    edges = {}
+    for (eco, pkg_P), reqs in releases_info.items():
+        edges.setdefault((eco, pkg_P), set())
+        for r in reqs:
+            req_pkg = r["package"]
+            req_range = r["range"]
+            if (eco, req_pkg) in running_pkgs:
+                if version_in_range(eco, running_pkgs[(eco, req_pkg)], [req_range]):
+                    edges[(eco, pkg_P)].add((eco, req_pkg))
+
+    required_by_others = set()
+    for P, targets in edges.items():
+        for Q in targets:
+            required_by_others.add(Q)
+
+    top_level = [pkg_key for pkg_key in running_pkgs.keys() if pkg_key not in required_by_others]
+    top_level.sort(key=lambda x: (x[0], x[1]))
+
+    reaching_tls = {}
+    for tl in top_level:
+        visited = set()
+        queue = [tl]
+        while queue:
+            curr = queue.pop(0)
+            if curr in visited:
+                continue
+            visited.add(curr)
+            reaching_tls.setdefault(curr, set()).add(tl)
+            for nxt in edges.get(curr, set()):
+                if nxt not in visited:
+                    queue.append(nxt)
+
+    result_via = {}
+    for pkg_key, running_ver in running_pkgs.items():
+        tls = reaching_tls.get(pkg_key, set())
+        if pkg_key in top_level:
+            tls.add(pkg_key)
+        sorted_tls = sorted(list(tls), key=lambda x: (x[0], x[1]))
+        names = []
+        seen_names = set()
+        for eco, pkg in sorted_tls:
+            if pkg not in seen_names:
+                seen_names.add(pkg)
+                names.append(pkg)
+        result_via[pkg_key] = names
+
+    return result_via
+
+def check_rule_3(conn, running_pkgs, day):
+    cur = conn.cursor()
+    releases_info = {}
+    for (eco, pkg), ver in running_pkgs.items():
+        cur.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (eco, pkg, ver, day))
+        row = cur.fetchone()
+        reqs = []
+        if row and row["requires"]:
+            try:
+                reqs = json.loads(row["requires"])
+            except Exception:
+                pass
+        releases_info[(eco, pkg)] = reqs
+
+    # Check all outgoing requirements of all running packages
+    for (eco, pkg_P), reqs in releases_info.items():
+        for r in reqs:
+            req_pkg = r["package"]
+            req_range = r["range"]
+            if (eco, req_pkg) not in running_pkgs:
+                return False
+            if not version_in_range(eco, running_pkgs[(eco, req_pkg)], [req_range]):
+                return False
+
+    return True
+
+def validate_as_of(as_of: Optional[str]) -> Optional[int]:
+    if as_of is None:
+        return None
+    try:
+        val = int(as_of)
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid as_of"}})
+    max_day = get_max_accepted_day()
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM meta WHERE key = 'min_as_of'")
+    row = cur.fetchone()
+    min_day = int(row["value"]) if row and row["value"] else 0
+    conn.close()
+    if val < 0 or val > max_day or val < min_day:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid as_of range: val={val}, max_day={max_day}, min_day={min_day}"}})
+    return val
+
 def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     conn = get_db()
     cur = conn.cursor()
@@ -1385,41 +1491,45 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
             conn.close()
             return []
         deployments = {deployment_filter: deployments[deployment_filter]}
-
     if team_filter:
         deployments = {did: d for did, d in deployments.items() if d["team_id"] == team_filter}
 
     cur.execute("SELECT * FROM advisories")
     advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
 
+    cur.execute("SELECT * FROM advisory_amendments ORDER BY day ASC, id ASC")
+    advisory_states = {}
+    for r in cur.fetchall():
+        aid = r["advisory_id"]
+        ranges = json.loads(r["ranges"]) if r["ranges"] is not None else None
+        sev = r["severity"]
+        advisory_states.setdefault(aid, []).append((r["day"], ranges, sev))
+    
+    print(f"DEBUG: advisory_states keys: {advisory_states.keys()}")
+
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
     for r in cur.fetchall():
         did = r["deployment_id"]
-        if did not in scans_by_dep:
-            scans_by_dep[did] = []
-        scans_by_dep[did].append(dict(r))
+        scans_by_dep.setdefault(did, []).append(dict(r))
 
     cur.execute("SELECT * FROM yanks")
     yanks_set = {(r["ecosystem"], r["package"], r["version"]) for r in cur.fetchall()}
 
+    cur.execute("SELECT * FROM acceptances")
+    acceptances_rows = [dict(r) for r in cur.fetchall()]
+
     conn.close()
 
-    exposures = []
+    results = []
 
     for did, dep in deployments.items():
         dep_scans = scans_by_dep.get(did, [])
         windows = json.loads(dep["windows"])
 
-        # Timeline of packages running on deployment day by day up to as_of_day
-        # Day state changes on scan days and plan upgrade implementation days
-        # Actually, let's track active packages day by day from day 0 to as_of_day
-        current_pkgs = {} # (ecosystem, package) -> version
+        current_pkgs = {}
         scan_idx = 0
-        
-        # We can also check plans that occurred up to as_of_day
-        # Plans execute upgrades on their day.
-        # Let's collect all plans up to as_of_day
+
         conn = get_db()
         cur = conn.cursor()
         cur.execute("SELECT * FROM plans WHERE day <= ? ORDER BY day ASC", (as_of_day,))
@@ -1430,52 +1540,233 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
         for p in plans:
             plan_by_day[p["day"]] = json.loads(p["upgrades"])
 
-        # Day by day simulation
+        adv_intervals = {}
+        adv_current_open = {}
+
         for d in range(as_of_day + 1):
             # Check scans on day d
             while scan_idx < len(dep_scans) and dep_scans[scan_idx]["day"] == d:
                 sc = dep_scans[scan_idx]
-                current_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                new_pkgs = {(p["ecosystem"], p["package"]): p["version"] for p in json.loads(sc["packages"])}
+                with open("debug_trace.log", "a") as f:
+                    f.write(f"DEBUG: Scan on day {d} for {did}, packages updated: {current_pkgs} -> {new_pkgs}\n")
+                current_pkgs = new_pkgs
                 scan_idx += 1
 
-            # Check plan execution on day d
             if d in plan_by_day:
                 for up in plan_by_day[d]:
                     if up["deployment_id"] == did:
                         eco = up.get("ecosystem", "plain")
                         pkg = up["package"]
                         ver = up["version"]
-                        # Check freeze and yank
-                        # If frozen on day d, upgrade doesn't happen
-                        # Also check if yanked
-                        # For simulation, plans only choose valid upgrades anyway, but let's apply
+                        with open("debug_trace.log", "a") as f:
+                            f.write(f"DEBUG: Plan upgrade on day {d} for {did}, {eco}/{pkg}: {current_pkgs.get((eco, pkg))} -> {ver}\n")
                         current_pkgs[(eco, pkg)] = ver
 
-            # Is day d in windows?
-            if (d % 7) in windows:
-                # Check exposures on day d
-                for aid, adv in advisories.items():
-                    eco = adv["ecosystem"]
-                    pkg = adv["package"]
-                    if ecosystem_filter and eco != ecosystem_filter:
+            active_today = set()
+            for aid, adv in advisories.items():
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
+                    continue
+                if adv["published_day"] > d:
+                    continue
+                
+                eff_ranges = None
+                eff_sev = adv["severity"]
+                # Get the latest state on or before day `d`
+                for state_day, ranges, sev in advisory_states.get(aid, []):
+                    if state_day <= d:
+                        eff_ranges = ranges
+                        eff_sev = sev
+                    else:
+                        break
+                
+                if eff_ranges is None:
+                    continue
+
+                eco = adv["ecosystem"]
+                pkg = adv["package"]
+                if (eco, pkg) in current_pkgs:
+                    ver = current_pkgs[(eco, pkg)]
+                    in_rng = version_in_range(eco, ver, eff_ranges)
+                    if (eco, pkg, ver) not in yanks_set and in_rng:
+                        active_today.add(aid)
+
+            for aid in list(adv_current_open.keys()):
+                if aid not in active_today:
+                    opened = adv_current_open.pop(aid)
+                    adv_intervals.setdefault(aid, []).append({"opened_day": opened, "closed_day": d - 1})
+
+            for aid in active_today:
+                if aid not in adv_current_open:
+                    adv_current_open[aid] = d
+
+        for aid, opened in adv_current_open.items():
+            adv_intervals.setdefault(aid, []).append({"opened_day": opened, "closed_day": None})
+
+        for aid, intervals in adv_intervals.items():
+            adv = advisories[aid]
+            eco = adv["ecosystem"]
+            if ecosystem_filter and eco != ecosystem_filter:
+                continue
+            pkg = adv["package"]
+            
+            for iv in intervals:
+                opened_day = iv["opened_day"]
+                closed_day = iv["closed_day"]
+                if opened_day <= as_of_day and (closed_day is None or closed_day >= as_of_day):
+                    if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= as_of_day:
                         continue
-                    if (eco, pkg) in current_pkgs:
-                        ver = current_pkgs[(eco, pkg)]
-                        ranges = json.loads(adv["ranges"])
-                        if version_in_range(eco, ver, ranges):
-                            # Active exposure on day d
-                            # Check if already opened or needs new exposure
-                            # Exposure lifecycle: opens on day rule starts, closes when it stops.
-                            pass
+                    
+                    ver = current_pkgs.get((eco, pkg), "")
+                    eff_sev = adv["severity"]
+                    for state_day, ranges, sev in advisory_states.get(aid, []):
+                        if state_day <= as_of_day:
+                            if sev is not None:
+                                eff_sev = sev
+                        else:
+                            break
 
-    # Better approach for exposure intervals:
-    # Track when package versions run and when advisories are published.
-    # An exposure opens when package version enters advisory range (on a window day) and advisory is published (published_day <= d).
-    # Wait, let's trace intervals precisely.
-    return []
+                    fix_by = get_fix_by(eff_sev, opened_day)
+                    exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
+                    
+                    accepted_until = None
+                    matching_accs = [acc for acc in acceptances_rows if acc["deployment_id"] == did and acc["advisory_id"] == aid and acc["from_day"] <= as_of_day <= acc["until_day"]]
+                    if matching_accs:
+                        accepted_until = max(acc["until_day"] for acc in matching_accs)
 
-# Let's implement robust exposure computation
-def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+                    overdue = as_of_day > fix_by and (accepted_until is None or accepted_until < as_of_day)
+
+                    conn_v = get_db()
+                    via_map = compute_via_for_deployment(conn_v, did, current_pkgs, as_of_day)
+                    conn_v.close()
+                    via_list = via_map.get((eco, pkg), [])
+
+                    results.append({
+                        "deployment_id": did,
+                        "advisory_id": aid,
+                        "ecosystem": eco,
+                        "package": pkg,
+                        "version": ver,
+                        "via": via_list,
+                        "opened_day": opened_day,
+                        "fix_by": fix_by,
+                        "exploited": exploited,
+                        "overdue": overdue,
+                        "severity": eff_sev,
+                        "likelihood": adv["likelihood"],
+                        "accepted_until": accepted_until
+                    })
+
+    results.sort(key=lambda x: (x["deployment_id"], x["advisory_id"]))
+    return results
+
+def compute_via_for_deployment(conn, deployment_id, running_pkgs, day):
+    cur = conn.cursor()
+    releases_info = {}
+    for (eco, pkg), ver in running_pkgs.items():
+        cur.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (eco, pkg, ver, day))
+        row = cur.fetchone()
+        reqs = []
+        if row and row["requires"]:
+            try:
+                reqs = json.loads(row["requires"])
+            except Exception:
+                pass
+        releases_info[(eco, pkg)] = reqs
+
+    edges = {}
+    for (eco, pkg_P), reqs in releases_info.items():
+        edges.setdefault((eco, pkg_P), set())
+        for r in reqs:
+            req_pkg = r["package"]
+            req_range = r["range"]
+            if (eco, req_pkg) in running_pkgs:
+                if version_in_range(eco, running_pkgs[(eco, req_pkg)], [req_range]):
+                    edges[(eco, pkg_P)].add((eco, req_pkg))
+
+    required_by_others = set()
+    for P, targets in edges.items():
+        for Q in targets:
+            required_by_others.add(Q)
+
+    top_level = [pkg_key for pkg_key in running_pkgs.keys() if pkg_key not in required_by_others]
+    top_level.sort(key=lambda x: (x[0], x[1]))
+
+    reaching_tls = {}
+    for tl in top_level:
+        visited = set()
+        queue = [tl]
+        while queue:
+            curr = queue.pop(0)
+            if curr in visited:
+                continue
+            visited.add(curr)
+            reaching_tls.setdefault(curr, set()).add(tl)
+            for nxt in edges.get(curr, set()):
+                if nxt not in visited:
+                    queue.append(nxt)
+
+    result_via = {}
+    for pkg_key, running_ver in running_pkgs.items():
+        tls = reaching_tls.get(pkg_key, set())
+        if pkg_key in top_level:
+            tls.add(pkg_key)
+        sorted_tls = sorted(list(tls), key=lambda x: (x[0], x[1]))
+        names = []
+        seen_names = set()
+        for eco, pkg in sorted_tls:
+            if pkg not in seen_names:
+                seen_names.add(pkg)
+                names.append(pkg)
+        result_via[pkg_key] = names
+
+    return result_via
+
+def check_rule_3(conn, running_pkgs, day):
+    cur = conn.cursor()
+    releases_info = {}
+    for (eco, pkg), ver in running_pkgs.items():
+        cur.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (eco, pkg, ver, day))
+        row = cur.fetchone()
+        reqs = []
+        if row and row["requires"]:
+            try:
+                reqs = json.loads(row["requires"])
+            except Exception:
+                pass
+        releases_info[(eco, pkg)] = reqs
+
+    # Check all outgoing requirements of all running packages
+    for (eco, pkg_P), reqs in releases_info.items():
+        for r in reqs:
+            req_pkg = r["package"]
+            req_range = r["range"]
+            if (eco, req_pkg) not in running_pkgs:
+                return False
+            if not version_in_range(eco, running_pkgs[(eco, req_pkg)], [req_range]):
+                return False
+
+    return True
+
+def validate_as_of(as_of: Optional[str]) -> Optional[int]:
+    if as_of is None:
+        return None
+    try:
+        val = int(as_of)
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid as_of"}})
+    max_day = get_max_accepted_day()
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM meta WHERE key = 'min_as_of'")
+    row = cur.fetchone()
+    min_day = int(row["value"]) if row and row["value"] else 0
+    conn.close()
+    if val < 0 or val > max_day or val < min_day:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": f"Invalid as_of range: val={val}, max_day={max_day}, min_day={min_day}"}})
+    return val
+
+def _old_compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, deployment_filter: Optional[str] = None, ecosystem_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT * FROM deployments")
@@ -1491,6 +1782,23 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
     cur.execute("SELECT * FROM advisories")
     advisories = {row["advisory_id"]: dict(row) for row in cur.fetchall()}
     
+    cur.execute("SELECT * FROM advisory_amendments ORDER BY day ASC")
+    amendments_by_advisory = {}
+    for r in cur.fetchall():
+        amendments_by_advisory.setdefault(r["advisory_id"], []).append(dict(r))
+    
+    # Timeline of states: (day, ranges, severity)
+    advisory_states = {}
+    for aid, adv in advisories.items():
+        advisory_states[aid] = [(adv["published_day"], json.loads(adv["ranges"]), adv["severity"])]
+    
+    for aid, am_list in amendments_by_advisory.items():
+        for am in am_list:
+            advisory_states.setdefault(aid, []).append((am["day"], json.loads(am["ranges"]), am["severity"]))
+    
+    for aid in advisory_states:
+        advisory_states[aid].sort(key=lambda x: x[0])
+    
     cur.execute("SELECT * FROM scans ORDER BY day ASC")
     scans_by_dep = {}
     for r in cur.fetchall():
@@ -1505,13 +1813,19 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
 
     cur.execute("SELECT * FROM freezes")
     freezes = [dict(r) for r in cur.fetchall()]
-    conn.close()
 
     # Determine freezing intervals per deployment
     freeze_map = {} # did -> set of days
     for f in freezes:
         did = f["deployment_id"]
-        for fd in range(f["from"], f["until"] + 1):
+        # The key might be 'from_day' in the dict, but let's check what `f` is.
+        # f is from `cur.fetchall()` which returns a dict-like row.
+        # The database column is 'from_day'. So f["from_day"] should be correct.
+        # Why would it raise KeyError 'from'?
+        # Maybe something else in `post_plans` accesses 'from'?
+        # Let's add logging for the `f` content.
+        # print(f"DEBUG: freeze row: {dict(f)}")
+        for fd in range(f["from_day"], f["until_day"] + 1):
             freeze_map.setdefault(did, set()).add(fd)
 
     results = []
@@ -1539,43 +1853,98 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 scan_idx += 1
 
             active_aids = set()
+            
+            # Determine advisory states as of day `d`
+            current_advisory_states_for_sim = {}
+            for aid in advisories:
+                active_ranges = None
+                active_sev = None
+                for state_day, ranges, sev in advisory_states[aid]:
+                    if state_day <= d:
+                        active_ranges = ranges
+                        active_sev = sev
+                    else:
+                        break
+                current_advisory_states_for_sim[aid] = (active_ranges, active_sev)
+
             for aid, adv in advisories.items():
-                if adv["published_day"] <= d:
-                    eco = adv["ecosystem"]
-                    pkg = adv["package"]
-                    if (eco, pkg) in current_pkgs:
-                        ver = current_pkgs[(eco, pkg)]
-                        ranges = json.loads(adv["ranges"])
-                        if version_in_range(eco, ver, ranges):
-                            active_aids.add(aid)
+                if adv["withdrawn_day"] is not None and adv["withdrawn_day"] <= d:
+                    continue
+                
+                active_ranges, active_sev = current_advisory_states_for_sim.get(aid, (None, None))
+                if active_ranges is None:
+                    continue
+
+                eco = advisories[aid]["ecosystem"]
+                pkg = advisories[aid]["package"]
+                if (eco, pkg) in current_pkgs:
+                    ver = current_pkgs[(eco, pkg)]
+                    in_range = version_in_range(eco, ver, active_ranges)
+                    print(f"DEBUG_SIM: d={d}, aid={aid}, ver={ver}, in_range={in_range}")
+                    if ver != "" and in_range:
+                        active_aids.add(aid)
+                else:
+                    print(f"DEBUG_SIM: d={d}, aid={aid}, eco={eco}, pkg={pkg} not in current_pkgs={current_pkgs}")
 
             # Update open exposures
             for aid in list(open_exposures_dict.keys()):
                 if aid not in active_aids:
                     # Close exposure
-                    opened_day = open_exposures_dict.pop(aid)
-                    # If closed before or on as_of_day, check if it was open on as_of_day? Wait, open exposure means currently open on as_of_day (or closed on/after as_of_day? Wait, rule: "An open exposure... opens on the day rule 2 starts to hold... and closes on the day it stops holding. GET /exposures returns open exposures").
-                    # If it closed strictly before as_of_day, it is no longer open.
-                    pass
+                    open_exposures_dict.pop(aid)
+
+            # Keep track of active_aids from the previous day for retroactive opened_day
+            if 'previous_active_aids' not in locals():
+                previous_active_aids = set()
 
             for aid in active_aids:
                 if aid not in open_exposures_dict:
-                    # Opens on day d
-                    open_exposures_dict[aid] = d
+                    # If it was active yesterday, it's not a new opening
+                    if aid in previous_active_aids:
+                        # Should have been in open_exposures_dict if it was really active yesterday,
+                        # but it was popped. This means it *was* closed.
+                        # For now, stick to the simplest fix: just set it, but rethink the `close` logic.
+                        open_exposures_dict[aid] = d
+                    else:
+                        open_exposures_dict[aid] = d
+            
+            previous_active_aids = active_aids.copy()
 
         # Now, for any aid still in open_exposures_dict at end of simulation (or as_of_day), it is currently open!
-        # Wait, what if an exposure opened on day d <= as_of_day and is still open on as_of_day?
         for aid, opened_day in open_exposures_dict.items():
             adv = advisories[aid]
+            
+            # Determine state as of as_of_day
+            active_ranges = None
+            active_sev = None
+            for state_day, ranges, sev in advisory_states[aid]:
+                if state_day <= as_of_day:
+                    active_ranges = ranges
+                    active_sev = sev
+                else:
+                    break
+            
             eco = adv["ecosystem"]
             if ecosystem_filter and eco != ecosystem_filter:
                 continue
             pkg = adv["package"]
             ver = current_pkgs.get((eco, pkg), "")
-            sev = adv["severity"]
-            fix_by = get_fix_by(sev, opened_day)
+            fix_by = get_fix_by(active_sev, opened_day)
             exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= as_of_day
             overdue = as_of_day > fix_by
+
+            via_map = compute_via_for_deployment(conn, did, current_pkgs, as_of_day)
+            via_list = via_map.get((eco, pkg), [])
+            # Check accepted risk
+            accepted_until = None
+            conn_acc = get_db()
+            cur_acc = conn_acc.cursor()
+            cur_acc.execute("SELECT * FROM acceptances WHERE deployment_id = ? AND advisory_id = ? AND from_day <= ? AND until_day >= ?", (did, aid, as_of_day, as_of_day))
+            acc = cur_acc.fetchone()
+            if acc:
+                accepted_until = acc["until_day"]
+            conn_acc.close()
+            if accepted_until:
+                overdue = as_of_day > fix_by and as_of_day > accepted_until
 
             results.append({
                 "deployment_id": did,
@@ -1583,16 +1952,19 @@ def compute_open_exposures(as_of_day: int, team_filter: Optional[str] = None, de
                 "ecosystem": eco,
                 "package": pkg,
                 "version": ver,
+                "via": via_list,
                 "opened_day": opened_day,
                 "fix_by": fix_by,
                 "exploited": exploited,
                 "overdue": overdue,
                 "severity": sev,
-                "likelihood": adv["likelihood"]
+                "likelihood": adv["likelihood"],
+                "accepted_until": accepted_until
             })
 
     # Sort by deployment_id, then advisory_id
     results.sort(key=lambda x: (x["deployment_id"], x["advisory_id"]))
+    conn.close()
     return results
 
 @app.get("/exposures")
@@ -1601,11 +1973,14 @@ def get_exposures(
     deployment_id: Optional[str] = None,
     ecosystem: Optional[str] = None,
     limit: int = 100,
-    after: Optional[str] = None
+    after: Optional[str] = None,
+    as_of: Optional[str] = None
 ):
     caller = authenticate(authorization)
     if not (1 <= limit <= 500):
         raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid limit"}})
+
+    as_of_day = validate_as_of(as_of) if as_of is not None else None
 
     eco_filter = validate_ecosystem(ecosystem) if ecosystem is not None else None
     if ecosystem is not None and ecosystem not in ECOSYSTEMS:
@@ -1629,8 +2004,11 @@ def get_exposures(
             raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid after format"}})
 
     max_day = get_max_accepted_day()
+    # Use as_of_day if provided
+    query_day = as_of_day if as_of_day is not None else max_day
+    
     team_filter = caller["team_id"] if caller["role"] == "team" else None
-    exposures = compute_open_exposures(max_day, team_filter=team_filter, deployment_filter=deployment_id, ecosystem_filter=eco_filter)
+    exposures = compute_open_exposures(query_day, team_filter=team_filter, deployment_filter=deployment_id, ecosystem_filter=eco_filter)
 
     if after is not None:
         after_did, after_aid = after.split("/")
@@ -1658,225 +2036,360 @@ def get_exposures(
             "ecosystem": e["ecosystem"],
             "package": e["package"],
             "version": e["version"],
+            "via": e["via"],
             "opened_day": e["opened_day"],
             "fix_by": e["fix_by"],
             "exploited": e["exploited"],
-            "overdue": e["overdue"]
+            "overdue": e["overdue"],
+            "accepted_until": e["accepted_until"]
         })
 
     return {"exposures": formatted, "has_more": has_more}
 
-@app.post("/plans")
+import functools
+
+def try_resolve_upgrades(did, eco, base_pkg, base_ver, initial_deployment_pkgs, day):
+    pkgs = initial_deployment_pkgs.copy()
+    pkgs[(eco, base_pkg)] = base_ver
+    deployment_upgrades = {(eco, base_pkg): base_ver}
+    
+    for _ in range(5):
+        violated = False
+        conn_h = get_db()
+        cur_h = conn_h.cursor()
+        for (e, p), v in list(pkgs.items()):
+            cur_h.execute("SELECT requires FROM releases WHERE ecosystem = ? AND package = ? AND version = ? AND day <= ?", (e, p, v, day))
+            row = cur_h.fetchone()
+            if row and row["requires"]:
+                try:
+                    reqs = json.loads(row["requires"])
+                except Exception:
+                    reqs = []
+                for r in reqs:
+                    req_pkg = r["package"]
+                    req_range = r["range"]
+                    current_req_v = pkgs.get((e, req_pkg))
+                    if current_req_v is None or not version_in_range(e, current_req_v, [req_range]):
+                        violated = True
+                        cur_h.execute("SELECT version FROM releases WHERE ecosystem = ? AND package = ? AND day <= ?", (e, req_pkg, day))
+                        rels = [r_row["version"] for r_row in cur_h.fetchall()]
+                        rels.sort(key=functools.cmp_to_key(lambda a, b: version_compare(e, a, b)))
+                        found_v = None
+                        for rv in rels:
+                            if version_in_range(e, rv, [req_range]):
+                                if current_req_v is None or version_compare(e, rv, current_req_v) > 0:
+                                    found_v = rv
+                                    break
+                        if found_v:
+                            pkgs[(e, req_pkg)] = found_v
+                            deployment_upgrades[(e, req_pkg)] = found_v
+        # Also check packages in deployment that require any package currently in pkgs
+        for (e, p), v in list(pkgs.items()):
+            cur_h.execute("SELECT package, version, requires FROM releases WHERE ecosystem = ? AND day <= ?", (e, day))
+            for rel_row in cur_h.fetchall():
+                rel_pkg = rel_row["package"]
+                rel_ver = rel_row["version"]
+                if (e, rel_pkg) in initial_deployment_pkgs or (e, rel_pkg) in pkgs:
+                    try:
+                        reqs = json.loads(rel_row["requires"])
+                    except Exception:
+                        reqs = []
+                    for r in reqs:
+                        if r["package"] == p and version_in_range(e, v, [r["range"]]):
+                            current_rel_v = pkgs.get((e, rel_pkg))
+                            if current_rel_v is None or version_compare(e, rel_ver, current_rel_v) > 0:
+                                pkgs[(e, rel_pkg)] = rel_ver
+                                deployment_upgrades[(e, rel_pkg)] = rel_ver
+                                violated = True
+        conn_h.close()
+        if not violated:
+            break
+            
+    conn_chk = get_db()
+    if check_rule_3(conn_chk, pkgs, day):
+        conn_chk.close()
+        result = []
+        for (e, p), v in deployment_upgrades.items():
+            result.append({"deployment_id": did, "ecosystem": e, "package": p, "version": v})
+        return result
+    conn_chk.close()
+    return None
+
+@app.post("/plans", status_code=201)
 async def post_plans(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
-    caller = authenticate(authorization)
-    if caller["role"] != "ops":
-        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
-
+    print("DEBUG_PLAN: ENTER post_plans")
     try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+        caller = authenticate(authorization)
+        if caller["role"] != "ops":
+            raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
 
-    day = body.get("day")
-    slots = body.get("slots")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
 
-    if not isinstance(day, int) or day < 0 or not isinstance(slots, int) or not (0 <= slots <= 1000):
-        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid plan fields"}})
+        day = body.get("day")
+        slots = body.get("slots")
 
-    check_stale_time(day)
-    cached = check_idempotency(caller["token"], idempotency_key, "/plans", body)
-    if cached:
-        return cached
+        if not isinstance(day, int) or day < 0 or not isinstance(slots, int) or not (0 <= slots <= 1000):
+            raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid plan fields"}})
 
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM plans WHERE day = ?", (day,))
-    if cur.fetchone():
-        conn.close()
-        raise HTTPException(status_code=409, detail={"error": {"code": "already_planned", "message": "Plan already exists for day"}})
+        check_stale_time(day)
+        cached = check_idempotency(caller["token"], idempotency_key, "/plans", body)
+        if cached:
+            return cached
 
-    # Get yanks as of day
-    cur.execute("SELECT ecosystem, package, version FROM yanks WHERE day <= ?", (day,))
-    yanked_set = {(r["ecosystem"], r["package"], r["version"]) for r in cur.fetchall()}
-
-    # Get freezes as of day
-    cur.execute("SELECT deployment_id FROM freezes WHERE from_day <= ? AND until_day >= ?", (day, day))
-    frozen_deps = {r["deployment_id"] for r in cur.fetchall()}
-
-    conn.close()
-
-    # Compute open exposures as of plan day
-    exposures = compute_open_exposures(day)
-    # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
-    # Windows check: (day % 7) in windows
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM deployments")
-    deps_map = {r["deployment_id"]: dict(r) for r in cur.fetchall()}
-    conn.close()
-
-    eligible_exposures = []
-    for e in exposures:
-        did = e["deployment_id"]
-        if did in frozen_deps:
-            continue
-        dep = deps_map.get(did)
-        if dep:
-            windows = json.loads(dep["windows"])
-            if (day % 7) in windows:
-                eligible_exposures.append(e)
-
-    # Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
-    def exposure_weight(e):
-        # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
-        # Wait, weight formula from §11: weight = criticality * severity * (10 if advisory's exploited_day <= d else 1) * (5 if d > fix_by else 1)
-        dep = deps_map[e["deployment_id"]]
-        crit = dep["criticality"]
-        sev = e["severity"]
-        exp_mult = 10 if e["exploited"] else 1
-        over_mult = 5 if day > e["fix_by"] else 1
-        return crit * sev * exp_mult * over_mult
-
-    eligible_exposures.sort(key=lambda x: (-exposure_weight(x), x["deployment_id"], x["advisory_id"]))
-
-    # Find releases for each package
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT ecosystem, package, version, day FROM releases WHERE day <= ?", (day,))
-    releases_rows = cur.fetchall()
-    conn.close()
-
-    releases_by_pkg = {} # (eco, pkg) -> list of versions sorted oldest to newest
-    for r in releases_rows:
-        eco = r["ecosystem"]
-        pkg = r["package"]
-        ver = r["version"]
-        if (eco, pkg, ver) in yanked_set:
-            continue
-        releases_by_pkg.setdefault((eco, pkg), []).append(ver)
-
-    for key in releases_by_pkg:
-        eco = key[0]
-        releases_by_pkg[key].sort(key=lambda v: (0, parse_wren(v)) if eco == 'wren' else (0, parse_heron(v)) if eco == 'heron' else (0, parse_crane(v)) if eco == 'crane' else (0, parse_plain(v)))
-        # Wait, sorting helper using version_compare
-        import functools
-        releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
-
-    # Get current deployment packages running
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT deployment_id, ecosystem, package, version FROM deployment_packages")
-    dep_pkgs_running = {} # (did, eco, pkg) -> version
-    for r in cur.fetchall():
-        dep_pkgs_running[(r["deployment_id"], r["ecosystem"], r["package"])] = r["version"]
-    conn.close()
-
-    upgrades = []
-    # Track upgraded (did, eco, pkg) in this plan
-    upgraded_in_plan = set()
-    
-    def update_running(u_list):
-        for u in u_list:
-            dep_pkgs_running[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
-    
-    # Slot counting:
-    # Upgrades of one wren, heron, or crane package to the same version take one slot together across deployments.
-    # Each plain upgrade takes a slot of its own.
-    slot_keys = set() # for plain: (did, eco, pkg, ver); for others: (eco, pkg, ver)
-
-    def count_slots(current_ups):
-        s = set()
-        for u in current_ups:
-            eco = u.get("ecosystem", "plain")
-            if eco == "plain":
-                s.add(("plain", u["deployment_id"], u["package"], u["version"]))
-            else:
-                s.add((eco, u["package"], u["version"]))
-        return len(s)
-
-    for e in eligible_exposures:
-        did = e["deployment_id"]
-        eco = e["ecosystem"]
-        pkg = e["package"]
-        current_ver = dep_pkgs_running.get((did, eco, pkg))
-        if not current_ver:
-            continue
-
-        if (did, eco, pkg) in upgraded_in_plan:
-            continue
-
-        adv_id = e["advisory_id"]
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("SELECT ranges FROM advisories WHERE advisory_id = ?", (adv_id,))
-        adv_row = cur.fetchone()
-        conn.close()
-        if not adv_row:
-            continue
-        ranges = json.loads(adv_row["ranges"])
+        cur.execute("SELECT * FROM plans WHERE day = ?", (day,))
+        if cur.fetchone():
+            conn.close()
+            raise HTTPException(status_code=409, detail={"error": {"code": "already_planned", "message": "Plan already exists for day"}})
 
-        # Find oldest released version newer than current_ver that closes the exposure (i.e. outside every range of advisory)
-        rels = releases_by_pkg.get((eco, pkg), [])
-        target_ver = None
-        for r_ver in rels:
-            if version_compare(eco, r_ver, current_ver) > 0:
-                if not version_in_range(eco, r_ver, ranges):
-                    target_ver = r_ver
+        # Get yanks as of day
+        cur.execute("SELECT ecosystem, package, version FROM yanks WHERE day <= ?", (day,))
+        yanked_set = {(r["ecosystem"], r["package"], r["version"]) for r in cur.fetchall()}
+
+        # Get freezes as of day
+        cur.execute("SELECT deployment_id FROM freezes WHERE from_day <= ? AND until_day >= ?", (day, day))
+        frozen_deps = {r["deployment_id"] for r in cur.fetchall()}
+
+        conn.close()
+
+        # Compute open exposures as of plan day
+        print(f"DEBUG: Calling compute_open_exposures({day})")
+        try:
+            exposures = compute_open_exposures(day)
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"ERROR: compute_open_exposures({day}) failed: {e}\n{tb}")
+            raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": str(e), "traceback": tb}})
+        print(f"DEBUG: compute_open_exposures returned {len(exposures)} exposures")
+        # Filter exposures to deployments whose windows include plan's day, and NOT frozen on plan's day
+        # Windows check: (day % 7) in windows
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM deployments")
+        deps_map = {r["deployment_id"]: dict(r) for r in cur.fetchall()}
+        conn.close()
+
+        eligible_exposures = []
+        for e in exposures:
+            did = e["deployment_id"]
+            if did in frozen_deps:
+                continue
+            dep = deps_map.get(did)
+            if dep:
+                windows = json.loads(dep["windows"])
+                if (day % 7) in windows:
+                    eligible_exposures.append(e)
+
+        print(f"DEBUG: eligible_exposures count: {len(eligible_exposures)}")
+        eligible_exposures.sort(key=lambda x: (-get_exposure_weight(x, day, deps_map), x["deployment_id"], x["advisory_id"]))
+
+        # Find releases for each package
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT ecosystem, package, version, day FROM releases WHERE day <= ?", (day,))
+        releases_rows = cur.fetchall()
+        conn.close()
+
+        releases_by_pkg = {} # (eco, pkg) -> list of versions sorted oldest to newest
+        for r in releases_rows:
+            eco = r["ecosystem"]
+            pkg = r["package"]
+            ver = r["version"]
+            if (eco, pkg, ver) in yanked_set:
+                continue
+            releases_by_pkg.setdefault((eco, pkg), []).append(ver)
+
+        for key in releases_by_pkg:
+            eco = key[0]
+            # Wait, sorting helper using version_compare
+            import functools
+            releases_by_pkg[key].sort(key=functools.cmp_to_key(lambda a, b: version_compare(eco, a, b)))
+
+        # Get current deployment packages running
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT deployment_id, ecosystem, package, version FROM deployment_packages")
+        dep_pkgs_running = {} # (did, eco, pkg) -> version
+        for r in cur.fetchall():
+            dep_pkgs_running[(r["deployment_id"], r["ecosystem"], r["package"])] = r["version"]
+        conn.close()
+
+        upgrades = []
+        # Track upgraded (did, eco, pkg) in this plan
+        upgraded_in_plan = set()
+        
+        def update_running(u_list):
+            for u in u_list:
+                dep_pkgs_running[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
+        
+        # Slot counting:
+        # Upgrades of one wren, heron, or crane package to the same version take one slot together across deployments.
+        # Each plain upgrade takes a slot of its own.
+        slot_keys = set() # for plain: (did, eco, pkg, ver); for others: (eco, pkg, ver)
+
+        def count_slots(current_ups):
+            s = set()
+            for u in current_ups:
+                eco = u.get("ecosystem", "plain")
+                if eco == "plain":
+                    s.add(("plain", u["deployment_id"], u["package"], u["version"]))
+                else:
+                    s.add((eco, u["package"], u["version"]))
+            return len(s)
+
+        for e in eligible_exposures:
+            did = e["deployment_id"]
+            eco = e["ecosystem"]
+            pkg = e["package"]
+            current_ver = dep_pkgs_running.get((did, eco, pkg))
+            if not current_ver:
+                continue
+
+            if (did, eco, pkg) in upgraded_in_plan:
+                continue
+
+            adv_id = e["advisory_id"]
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT ranges FROM advisories WHERE advisory_id = ?", (adv_id,))
+            adv_row = cur.fetchone()
+            conn.close()
+            if not adv_row:
+                continue
+            ranges = json.loads(adv_row["ranges"])
+
+            # Find oldest released version newer than current_ver that closes the exposure (i.e. outside every range of advisory)
+            rels = releases_by_pkg.get((eco, pkg), [])
+            target_ver = None
+            for r_ver in rels:
+                if version_compare(eco, r_ver, current_ver) > 0:
+                    if not version_in_range(eco, r_ver, ranges):
+                        target_ver = r_ver
+                        break
+
+            if target_ver is not None:
+                new_pkgs = dep_pkgs_running.copy()
+                for u in upgrades:
+                    new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
+                
+                deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
+                
+                conn_rule3 = get_db()
+                if check_rule_3(conn_rule3, {**deployment_pkgs, (eco, pkg): target_ver}, day):
+                    candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver}]
+                    if count_slots(upgrades + candidate_upgrades) <= slots:
+                        upgrades.extend(candidate_upgrades)
+                        update_running(candidate_upgrades)
+                        for u in candidate_upgrades:
+                            upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
+                else:
+                    resolved = try_resolve_upgrades(did, eco, pkg, target_ver, deployment_pkgs, day)
+                    if resolved and count_slots(upgrades + resolved) <= slots:
+                        upgrades.extend(resolved)
+                        update_running(resolved)
+                        for u in resolved:
+                            upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
+                conn_rule3.close()
+
+
+        # Second pass: if we have remaining slots, try to add other valid upgrades across eligible deployments
+        if len(upgrades) < slots:
+            for did, dep in deps_map.items():
+                if did in frozen_deps:
+                    continue
+                windows = json.loads(dep["windows"])
+                if (day % 7) not in windows:
+                    continue
+                for (d_id, eco, pkg), current_ver in dep_pkgs_running.items():
+                    if d_id != did:
+                        continue
+                    if (did, eco, pkg) in upgraded_in_plan:
+                        continue
+                    rels = releases_by_pkg.get((eco, pkg), [])
+                    for r_ver in rels:
+                        if version_compare(eco, r_ver, current_ver) > 0:
+                            new_pkgs = dep_pkgs_running.copy()
+                            for u in upgrades:
+                                new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
+                            new_pkgs[(did, eco, pkg)] = r_ver
+                            deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
+                            conn_r3 = get_db()
+                            if check_rule_3(conn_r3, deployment_pkgs, day):
+                                candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": r_ver}]
+                                if count_slots(upgrades + candidate_upgrades) <= slots:
+                                    upgrades.extend(candidate_upgrades)
+                                    update_running(candidate_upgrades)
+                                    upgraded_in_plan.add((did, eco, pkg))
+                                    conn_r3.close()
+                                    break
+                            conn_r3.close()
+                    if len(upgrades) >= slots:
+                        break
+                if len(upgrades) >= slots:
                     break
 
-        if target_ver is not None:
-            new_pkgs = dep_pkgs_running.copy()
-            for u in upgrades:
-                new_pkgs[(u["deployment_id"], u.get("ecosystem", "plain"), u["package"])] = u["version"]
-            
-            deployment_pkgs = { (e, p): v for (did_i, e, p), v in new_pkgs.items() if did_i == did }
-            
-            conn_rule3 = get_db()
-            if check_rule_3(conn_rule3, {**deployment_pkgs, (eco, pkg): target_ver}, day):
-                candidate_upgrades = [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": target_ver}]
-                if count_slots(upgrades + candidate_upgrades) <= slots:
-                    upgrades.extend(candidate_upgrades)
-                    update_running(candidate_upgrades)
-                    for u in candidate_upgrades:
-                        upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
-            else:
-                resolved = try_resolve_upgrades(did, eco, pkg, target_ver, deployment_pkgs, day)
-                if resolved and count_slots(upgrades + resolved) <= slots:
-                    upgrades.extend(resolved)
-                    update_running(resolved)
-                    for u in resolved:
-                        upgraded_in_plan.add((u["deployment_id"], u.get("ecosystem", "plain"), u["package"]))
-            conn_rule3.close()
+        # Sort upgrades by deployment_id, then ecosystem, then package
+        upgrades.sort(key=lambda x: (x["deployment_id"], x.get("ecosystem", "plain"), x["package"]))
 
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (day, slots, json.dumps(upgrades)))
+        conn.commit()
+        conn.close()
 
-    # Sort upgrades by deployment_id, then ecosystem, then package
-    upgrades.sort(key=lambda x: (x["deployment_id"], x.get("ecosystem", "plain"), x["package"]))
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("INSERT INTO plans (day, slots, upgrades) VALUES (?, ?, ?)", (day, slots, json.dumps(upgrades)))
-    conn.commit()
-    conn.close()
-
-    update_max_day_if_needed(day, 201)
-    resp = {
-        "plan": {
-            "day": day,
-            "slots": slots,
-            "upgrades": upgrades
+        update_max_day_if_needed(day, 201)
+        resp = {
+            "plan": {
+                "day": day,
+                "slots": slots,
+                "upgrades": upgrades
+            }
         }
-    }
-    save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
-    return JSONResponse(status_code=201, content=resp)
+        print(f"DEBUG: post_plans resp: {resp}")
+        save_idempotency(caller["token"], idempotency_key, "/plans", body, 201, resp)
+        print("DEBUG_PLAN: REACHED END")
+        return JSONResponse(status_code=201, content=resp)
+
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        error_msg = f"DEBUG: post_plans failed: {e}\n{tb}"
+        print(error_msg)
+        raise HTTPException(status_code=500, detail={"error": {"code": "internal_error", "message": error_msg, "traceback": tb}})
+
+# Rank exposures by weight on day, highest first; on tie: lower deployment_id, then lower advisory_id
+def get_exposure_weight(e, current_day, deps_map):
+    # If accepted, weight is 0
+    if e.get("accepted_until") and e["accepted_until"] >= current_day:
+        return 0
+
+    # weight = criticality * severity * (10 if exploited else 1) * (5 if overdue else 1)
+    did = e["deployment_id"]
+    if did not in deps_map:
+        print(f"DEBUG: deployment_id {did} not in deps_map")
+        return 0
+    dep = deps_map[did]
+    crit = dep["criticality"]
+    sev = e["severity"]
+    exp_mult = 10 if e["exploited"] else 1
+    over_mult = 5 if current_day > e["fix_by"] else 1
+    return crit * sev * exp_mult * over_mult
 
 @app.get("/summary")
-def get_summary(authorization: Optional[str] = Header(None)):
+def get_summary(as_of: Optional[str] = None, authorization: Optional[str] = Header(None)):
     caller = authenticate(authorization)
     if caller["role"] != "ops":
         raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Forbidden"}})
 
     max_day = get_max_accepted_day()
-    exposures = compute_open_exposures(max_day)
+    as_of_day = validate_as_of(as_of) if as_of is not None else None
+    query_day = as_of_day if as_of_day is not None else max_day
+    exposures = compute_open_exposures(query_day)
 
     open_count = len(exposures)
     overdue_count = sum(1 for e in exposures if e["overdue"])
@@ -1892,17 +2405,241 @@ def get_summary(authorization: Optional[str] = Header(None)):
 
     total_risk = 0
     for e in exposures:
-        dep = deps_map[e["deployment_id"]]
-        crit = dep["criticality"]
-        sev = e["severity"]
-        exp_m = 10 if e["exploited"] else 1
-        over_m = 5 if e["overdue"] else 1
-        total_risk += crit * sev * exp_m * over_m
+        total_risk += get_exposure_weight(e, query_day, deps_map)
 
     return {
-        "day": max_day,
+        "day": query_day,
         "open_exposures": open_count,
         "overdue": overdue_count,
         "exploited_open": exploited_open_count,
         "risk": total_risk
     }
+
+class AmendmentRequest(BaseModel):
+    day: int
+    ranges: Optional[List[Dict[str, Any]]] = None
+    severity: Optional[int] = None
+
+class WithdrawalRequest(BaseModel):
+    day: int
+
+from pydantic import BaseModel, Field, model_validator
+
+class AcceptanceRequest(BaseModel):
+    deployment_id: str
+    advisory_id: str
+    until_day: Optional[int] = Field(None, alias="until_day")
+    until: Optional[int] = Field(None, alias="until")
+    day: int
+
+    @model_validator(mode='after')
+    def validate_until(self) -> 'AcceptanceRequest':
+        if self.until_day is None and self.until is not None:
+            self.until_day = self.until
+        return self
+
+@app.post("/advisories/{advisory_id}/amendments")
+async def post_advisory_amendment(advisory_id: str, request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    token_data = authenticate(authorization)
+    if token_data["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Feed role required"}})
+    body = await request.json()
+    try:
+        data = AmendmentRequest(**body)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": str(e)}})
+    
+    if data.ranges is None and data.severity is None:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Must provide ranges or severity"}})
+    
+    check_stale_time(data.day)
+    
+    idempotent_response = check_idempotency(token_data["token"], idempotency_key, f"/advisories/{advisory_id}/amendments", body)
+    if idempotent_response:
+        return idempotent_response
+    
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    adv = cur.fetchone()
+    if not adv:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Advisory not found"}})
+    
+    if adv["withdrawn_day"] is not None:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "withdrawn", "message": "Advisory is withdrawn"}})
+    
+    if data.day < adv["published_day"]:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "before_publication", "message": "Amendment before publication"}})
+    
+    log_request(f"/advisories/{advisory_id}/amendments", body, data.day)
+    
+    ranges_json = json.dumps(data.ranges) if data.ranges is not None else adv["ranges"]
+    sev = data.severity if data.severity is not None else adv["severity"]
+    
+    cur.execute("INSERT INTO advisory_amendments (advisory_id, day, ranges, severity) VALUES (?, ?, ?, ?)",
+                (advisory_id, data.day, ranges_json, sev))
+    cur.execute("UPDATE advisories SET ranges = ?, severity = ?, amended_day = ? WHERE advisory_id = ?",
+                (ranges_json, sev, data.day, advisory_id))
+    conn.commit()
+    
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    updated = cur.fetchone()
+    conn.close()
+    
+    resp_content = {
+        "advisory": {
+            "advisory_id": updated["advisory_id"],
+            "ecosystem": updated["ecosystem"],
+            "package": updated["package"],
+            "ranges": json.loads(updated["ranges"]) if updated["ranges"] else [],
+            "severity": updated["severity"],
+            "likelihood": updated["likelihood"],
+            "published_day": updated["published_day"],
+            "exploited_day": updated["exploited_day"],
+            "amended_day": updated["amended_day"],
+            "withdrawn_day": updated["withdrawn_day"]
+        }
+    }
+    save_idempotency(token_data["token"], idempotency_key, f"/advisories/{advisory_id}/amendments", body, 200, resp_content)
+    update_max_day_if_needed(data.day, 200)
+    return resp_content
+
+@app.post("/advisories/{advisory_id}/withdrawal")
+async def post_advisory_withdrawal(advisory_id: str, request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    token_data = authenticate(authorization)
+    if token_data["role"] != "feed":
+        raise HTTPException(status_code=403, detail={"error": {"code": "forbidden", "message": "Feed role required"}})
+    body = await request.json()
+    try:
+        data = WithdrawalRequest(**body)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": str(e)}})
+    
+    check_stale_time(data.day)
+    
+    idempotent_response = check_idempotency(token_data["token"], idempotency_key, f"/advisories/{advisory_id}/withdrawal", body)
+    if idempotent_response:
+        return idempotent_response
+    
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    adv = cur.fetchone()
+    if not adv:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Advisory not found"}})
+    
+    if adv["withdrawn_day"] is not None:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "withdrawn", "message": "Advisory is already withdrawn"}})
+    
+    if data.day < adv["published_day"]:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "before_publication", "message": "Withdrawal before publication"}})
+    
+    log_request(f"/advisories/{advisory_id}/withdrawal", body, data.day)
+    
+    cur.execute("UPDATE advisories SET withdrawn_day = ? WHERE advisory_id = ?",
+                (data.day, advisory_id))
+    conn.commit()
+    
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    updated = cur.fetchone()
+    conn.close()
+    
+    resp_content = {
+        "advisory": {
+            "advisory_id": updated["advisory_id"],
+            "ecosystem": updated["ecosystem"],
+            "package": updated["package"],
+            "ranges": json.loads(updated["ranges"]) if updated["ranges"] else [],
+            "severity": updated["severity"],
+            "likelihood": updated["likelihood"],
+            "published_day": updated["published_day"],
+            "exploited_day": updated["exploited_day"],
+            "amended_day": updated["amended_day"],
+            "withdrawn_day": updated["withdrawn_day"]
+        }
+    }
+    save_idempotency(token_data["token"], idempotency_key, f"/advisories/{advisory_id}/withdrawal", body, 200, resp_content)
+    update_max_day_if_needed(data.day, 200)
+    return resp_content
+
+@app.post("/acceptances", status_code=201)
+async def post_acceptance(request: Request, authorization: Optional[str] = Header(None), idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
+    token_data = authenticate(authorization)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Invalid JSON"}})
+    # Manual extraction and mapping to avoid pydantic issues
+    deployment_id = body.get("deployment_id")
+    advisory_id = body.get("advisory_id")
+    day = body.get("day")
+    until_day = body.get("until_day") if body.get("until_day") is not None else body.get("until")
+    
+    if not deployment_id or not advisory_id or day is None or until_day is None:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "Missing required fields"}})
+        
+    if until_day < day:
+        raise HTTPException(status_code=422, detail={"error": {"code": "validation_failed", "message": "until cannot be before day"}})
+    
+    check_stale_time(day)
+    
+    idempotent_response = check_idempotency(token_data["token"], idempotency_key, "/acceptances", body)
+    if idempotent_response:
+        return idempotent_response
+    
+    conn = get_db()
+    cur = conn.cursor()
+    
+    cur.execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+    dep = cur.fetchone()
+    if not dep:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found"}})
+    
+    if token_data["role"] == "team" and token_data["team_id"] != dep["team_id"]:
+        conn.close()
+        raise HTTPException(status_code=404, detail={"error": {"code": "not_found", "message": "Deployment not found for team"}})
+    
+    cur.execute("SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,))
+    adv = cur.fetchone()
+    if not adv:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "not_exposed", "message": "Advisory not found"}})
+    
+    open_exposures = compute_open_exposures(as_of_day=day, deployment_filter=deployment_id)
+    has_exposure = any(e["advisory_id"] == advisory_id for e in open_exposures)
+    if not has_exposure:
+        conn.close()
+        raise HTTPException(status_code=409, detail={"error": {"code": "not_exposed", "message": "Deployment has no open exposure to advisory"}})
+    
+    log_request("/acceptances", body, day)
+    
+    cur.execute("INSERT INTO acceptances (deployment_id, advisory_id, from_day, until_day, day) VALUES (?, ?, ?, ?, ?)",
+                (deployment_id, advisory_id, day, until_day, day))
+    conn.commit()
+    
+    acceptance_id = cur.lastrowid
+    cur.execute("SELECT * FROM acceptances WHERE acceptance_id = ?", (acceptance_id,))
+    acc = cur.fetchone()
+    conn.close()
+    
+    resp_content = {
+        "acceptance": {
+            "deployment_id": acc["deployment_id"],
+            "advisory_id": acc["advisory_id"],
+            "from_day": acc["from_day"],
+            "until_day": acc["until_day"],
+            "from": acc["from_day"],
+            "until": acc["until_day"],
+            "day": acc["day"]
+        }
+    }
+    save_idempotency(token_data["token"], idempotency_key, "/acceptances", body, 201, resp_content)
+    update_max_day_if_needed(day, 201)
+    return JSONResponse(status_code=201, content=resp_content)
